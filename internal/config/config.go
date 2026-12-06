@@ -49,6 +49,7 @@ type Config struct {
 	Slack           Slack               `yaml:"slack"`
 	SelfHealth      *SelfHealth         `yaml:"selfHealth,omitempty"`   // optional; nil disables self-health degraded mode (ADR-0008)
 	Alertmanager    *AlertmanagerConfig `yaml:"alertmanager,omitempty"` // optional; nil disables the AM webhook receiver (ADR-0005)
+	Admin           *Admin              `yaml:"admin,omitempty"`        // optional; nil disables /admin and the maintenance pause controls (ADR-0020)
 	Proxies         []Proxy             `yaml:"proxies,omitempty"`
 	Monitors        []Monitor           `yaml:"monitors"`
 	SMTPMonitors    []SMTPMonitor       `yaml:"smtpMonitors,omitempty"` // optional; static-only SMTP probes
@@ -1326,6 +1327,12 @@ func (c *checker) validate(cfg *Config) {
 	// blocks need the slack channel set; userMapping is consumed from
 	// cfg.Slack.UserMapping directly inside the validator.
 	c.validateAlertmanager(cfg, seenSlackChannels)
+
+	// admin.* — see ADR-0020. announceChannels slugs must resolve to
+	// configured slack channels.
+	if cfg.Admin != nil {
+		c.validateAdmin(*cfg.Admin, seenSlackChannels)
+	}
 
 	// Monitor validation.
 	seenMonitors := map[string]struct{}{}

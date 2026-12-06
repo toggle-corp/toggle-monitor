@@ -521,3 +521,36 @@ alertmanager:
 		t.Errorf("Watchdog rule: expected final=true")
 	}
 }
+
+// TestLoad_alertmanager_parsesCriticalDirective: critical: is a
+// rule-level directive beside ignore:, at the top level and nested.
+func TestLoad_alertmanager_parsesCriticalDirective(t *testing.T) {
+	block := `
+alertmanager:
+  endpoint:
+    tokenEnv: ALERTMANAGER_WEBHOOK_TOKEN
+  match:
+    - when: {}
+      config:
+        slack: ops-alerts
+    - when: { alertname: "UPS*" }
+      critical: true
+      nested:
+        - when: { labels: { severity: "info" } }
+          critical: false
+`
+	cfg, err := config.Load(withAlertmanager(block))
+	if err != nil {
+		t.Fatalf("expected critical: to validate, got: %v", err)
+	}
+	ups := cfg.Alertmanager.Match[1]
+	if ups.Critical == nil || !*ups.Critical {
+		t.Errorf("UPS rule: expected critical=true, got %+v", ups.Critical)
+	}
+	if c := ups.Nested[0].Critical; c == nil || *c {
+		t.Errorf("nested rule: expected critical=false, got %+v", c)
+	}
+	if cfg.Alertmanager.Match[0].Critical != nil {
+		t.Errorf("root rule: expected critical unset, got %+v", *cfg.Alertmanager.Match[0].Critical)
+	}
+}

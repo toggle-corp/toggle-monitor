@@ -70,18 +70,23 @@ type AlertmanagerRateLimit struct {
 
 // AlertmanagerMatchRule is one node in the cascading alertmanager.match
 // tree. Grammar mirrors KubeMatchRule (ADR-0002) — When/Config/Nested
-// optional; Ignore/Final are rule-level directives.
+// optional; Ignore/Critical/Final are rule-level directives.
 //
 // When and Config are pointers so an absent block in YAML is
 // distinguishable from `{}` at use time — the cascade evaluator (next
 // slice) treats nil and empty the same, but the validator needs to
 // know whether the operator wrote anything at all.
+//
+// Critical resolves deepest-wins like Ignore. A resolved true posts the
+// alert past a maintenance hold and the per-channel rate limiter
+// (ADR-0020); a resolved Ignore true still suppresses it.
 type AlertmanagerMatchRule struct {
-	When   *AlertmanagerMatchWhen   `yaml:"when,omitempty"`
-	Ignore *bool                    `yaml:"ignore,omitempty"`
-	Final  bool                     `yaml:"final,omitempty"`
-	Config *AlertmanagerMatchConfig `yaml:"config,omitempty"`
-	Nested []AlertmanagerMatchRule  `yaml:"nested,omitempty"`
+	When     *AlertmanagerMatchWhen   `yaml:"when,omitempty"`
+	Ignore   *bool                    `yaml:"ignore,omitempty"`
+	Critical *bool                    `yaml:"critical,omitempty"`
+	Final    bool                     `yaml:"final,omitempty"`
+	Config   *AlertmanagerMatchConfig `yaml:"config,omitempty"`
+	Nested   []AlertmanagerMatchRule  `yaml:"nested,omitempty"`
 }
 
 // AlertmanagerMatchWhen is the selector vocabulary for an
