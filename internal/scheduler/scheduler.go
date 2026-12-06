@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -163,17 +164,41 @@ type SelfHealthReporter interface {
 	Report(slug string, kind probe.FailKind, success bool, at time.Time)
 }
 
+// MaintenanceGate reports the global maintenance pause (ADR-0020).
+// *maintenance.Manager satisfies it.
+type MaintenanceGate interface {
+	// Paused reports whether a pause is in effect at now.
+	Paused(now time.Time) bool
+	// LastPauseStart returns when the newest pause started, active or
+	// ended, or the zero time when there has been none. It changes with
+	// Paused, so a tick that saw no pause at its start can tell one
+	// started, and maybe ended, while its probe was out.
+	LastPauseStart() time.Time
+	// LastPauseSpan returns when the newest pause started and when it
+	// ended, or its planned end while it is open. Both are zero when
+	// there has been none.
+	LastPauseSpan() (start, end time.Time)
+}
+
 // Scheduler drives the configured set of monitors.
 type Scheduler struct {
-	repo       *store.Repo
-	sink       EventSink
-	sslSink    SSLSink
-	groupSink  GroupSink
-	pushPropag PushPropagation
-	metrics    Metrics
-	selfHealth SelfHealthReporter
-	log        *slog.Logger
-	now        func() time.Time
+	repo        *store.Repo
+	sink        EventSink
+	sslSink     SSLSink
+	groupSink   GroupSink
+	pushPropag  PushPropagation
+	metrics     Metrics
+	selfHealth  SelfHealthReporter
+	maintenance MaintenanceGate
+	log         *slog.Logger
+	now         func() time.Time
+
+	// pauseSeen is the latest time, in Unix nanoseconds, at which a
+	// maintenance pause was observed in effect. A committed check whose
+	// row was last checked before it, or before the gate's
+	// LastPauseStart, is the monitor's first check after a pause. Zero
+	// when no pause has been observed.
+	pauseSeen atomic.Int64
 
 	// missingParents tracks dependsOn references that didn't resolve
 	// to a known monitor at lookup time. Surfaced on /issues so the
@@ -230,6 +255,15 @@ func WithMetrics(m Metrics) Option { return func(s *Scheduler) { s.metrics = m }
 // degraded. nil disables the feature.
 func WithSelfHealth(r SelfHealthReporter) Option {
 	return func(s *Scheduler) { s.selfHealth = r }
+}
+
+// WithMaintenance wires the global maintenance pause (ADR-0020). While
+// the gate reports a pause, a tick probes nothing and writes nothing:
+// no last_* fields, no alert_events, no SSL state, no dependsOn pause,
+// no sink, dispatcher or self-health call. A probe already in flight
+// when the pause starts is discarded. nil means never paused.
+func WithMaintenance(g MaintenanceGate) Option {
+	return func(s *Scheduler) { s.maintenance = g }
 }
 
 // New constructs a Scheduler with sensible defaults.
@@ -380,6 +414,15 @@ func (s *Scheduler) runMonitor(ctx context.Context, p Plan) {
 // integration tests can drive the scheduler without running the
 // jittered loop.
 func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
+	// Maintenance gate (ADR-0020): checked before the dependsOn gate,
+	// which writes temporary-paused, so a paused tick touches nothing.
+	// tickAt anchors the check for a pause that starts and ends while
+	// this tick runs (pausedSince).
+	tickAt, paused := s.gateNow()
+	if paused {
+		return s.maintenanceTick(p, 0)
+	}
+
 	// dependsOn gate: any parent down, or paused behind a parent of its
 	// own → skip the probe and mark the child temporary-paused. No HTTP,
 	// no DB write to last_*, no alert event.
@@ -396,6 +439,11 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 				return ctx.Err()
 			}
 		}
+		// Re-read before every attempt: the first one may follow a
+		// parent-status query, and every other a retry backoff.
+		if s.paused() {
+			return s.maintenanceTick(p, time.Since(tickStart))
+		}
 		res = p.Prober.Probe(ctx)
 		if ctx.Err() != nil {
 			// SIGTERM mid-check: do NOT record context cancellation as
@@ -406,6 +454,12 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 		if res.Error == "" {
 			break
 		}
+	}
+
+	// A pause that started while the probe was in flight discards its
+	// result before anything reports or records it.
+	if s.paused() {
+		return s.maintenanceTick(p, time.Since(tickStart))
 	}
 
 	// A parent can go down, or be paused behind its own parent, while
@@ -419,12 +473,19 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 		return s.pause(ctx, p, time.Since(tickStart))
 	}
 
-	if s.metrics != nil {
+	// observeCheck records the completed check. It runs once the tick
+	// knows the check stands: a pause found under the row lock records
+	// the tick as a maintenance tick instead.
+	took := time.Since(tickStart)
+	observeCheck := func() {
+		if s.metrics == nil {
+			return
+		}
 		status := "ok"
 		if res.Error != "" {
 			status = "fail"
 		}
-		s.metrics.ObserveCheck(p.Slug, status, time.Since(tickStart))
+		s.metrics.ObserveCheck(p.Slug, status, took)
 		s.metrics.SetWorkerLastTick(float64(s.now().Unix()))
 	}
 
@@ -442,6 +503,7 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 	if s.selfHealth != nil {
 		s.selfHealth.Report(p.Slug, res.FailKind, res.Error == "", s.now())
 		if res.FailKind == probe.FailKindDNS {
+			observeCheck()
 			return nil
 		}
 	}
@@ -464,19 +526,39 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 	// resume from. While a parent holds the child, the result is not
 	// applied, whether it failed or succeeded, and the tick ends as a
 	// paused one.
+	//
+	// The maintenance pause is read under the lock as well, first, so a
+	// pause that starts after the checks above still discards the
+	// result, and so does one that started and ended while the probe was
+	// out, which no check above saw.
+	//
+	// On the first check after a pause, an announced incident's reminder
+	// clock moves past the paused span before the state machine runs
+	// (skipPause), and the moved clock is written with the check. A
+	// never-announced incident keeps its clock: it is announced again as
+	// an Open below.
 	var (
-		now     time.Time
-		resumed bool
-		held    bool
-		event   *alert.Event
+		now        time.Time
+		resumed    bool
+		afterPause bool
+		gated      bool
+		held       bool
+		event      *alert.Event
 	)
 	row, _, err := s.repo.CommitCheck(ctx, p.Slug, p.DependsOn, func(row store.MonitorRow, parents map[string]alert.Status) (store.CheckCommit, bool) {
+		if s.paused() || s.pausedSince(tickAt) {
+			gated = true
+			return store.CheckCommit{}, false
+		}
 		if anyHolds(parents) {
 			held = true
 			return store.CheckCommit{}, false
 		}
 		now = s.now()
 		prev, paused := resumeState(row)
+		if !neverAnnounced(row) {
+			prev = s.skipPause(prev, row, now)
+		}
 		next, ev := alert.Apply(prev, alert.Check{
 			Outcome:          outcome,
 			At:               now,
@@ -485,8 +567,13 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 			ReminderInterval: p.ReminderInterval,
 		})
 		resumed, event = paused, ev
+		afterPause = s.firstCheckAfterPause(row)
 		return store.CheckCommit{Next: next, At: now, StatusCode: res.Code, Error: res.Error, Event: ev}, true
 	})
+	if gated {
+		return s.maintenanceTick(p, took)
+	}
+	observeCheck()
 	if err != nil {
 		return err
 	}
@@ -504,7 +591,12 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 	// now as an Open, so it pools and counts toward the burst like any
 	// other failure. The stored incident is unchanged. Only the first
 	// resumed tick qualifies, so the announcement happens once.
-	if resumed && outcome == alert.OutcomeFail && neverAnnounced(row) {
+	//
+	// The first check after a maintenance pause qualifies the same way:
+	// the dispatcher drops pooled, never-announced Opens when a pause
+	// starts (coalesce.Manager.DropUnannounced), and this is where they
+	// are announced again if the monitor is still failing.
+	if (resumed || afterPause) && outcome == alert.OutcomeFail && neverAnnounced(row) {
 		event = &alert.Event{Type: alert.EventOpen, At: now, StatusCode: res.Code, Error: res.Error}
 	}
 
@@ -531,6 +623,11 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 	//     and flushes through the per-monitor sink in individual mode.
 	if event != nil && p.ChannelSlug != "" {
 		switch {
+		case s.skipPost(event):
+			// A maintenance pause started after the commit. A skipped
+			// Open leaves the incident never announced, and the first
+			// check after the pause announces it; a skipped Reminder
+			// waits for the next one.
 		case p.Critical:
 			if s.sink != nil {
 				if err := s.sink(ctx, row, p.ChannelSlug, p.Mentions, event); err != nil {
@@ -559,6 +656,11 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 	// tick gets a chance to fire its own alert. The hook is provided
 	// by lifecycle, which holds the reverse-dependsOn index and the
 	// per-monitor channel map.
+	//
+	// It runs even if a maintenance pause started after the commit: the
+	// temporary-paused writes and pool removals it makes follow from the
+	// committed Open, post nothing, and leave the children where the
+	// parent's incident needs them once the pause ends.
 	if event != nil && event.Type == alert.EventOpen && s.pushPropag != nil {
 		s.pushPropag(ctx, p.Slug, now)
 	}
@@ -570,6 +672,14 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 	// transport-failed). tlsInsecureSkipVerify implies "don't track SSL
 	// expiry": present the SSL state machine with TLSBearing=false so it
 	// routes to SSLStatusSkipped and emits no events.
+	//
+	// A maintenance pause that started after the uptime commit skips the
+	// SSL pass, its state write and its alert alike; the next check
+	// after the pause runs it from the stored state. Once the state is
+	// written, its alert goes out.
+	if s.paused() {
+		return nil
+	}
 	tlsBearingForSSL := p.TLSBearing && !p.TLSInsecureSkipVerify
 	sslCheck := alert.SSLCheck{
 		At:                  now,
@@ -606,6 +716,115 @@ func (s *Scheduler) Tick(ctx context.Context, p Plan) error {
 		if err := s.sslSink(ctx, row, p.ChannelSlug, p.Mentions, sslEvent); err != nil {
 			logSinkError(s.log, "ssl sink", p.Slug, string(sslEvent.Type), err)
 		}
+	}
+	return nil
+}
+
+// paused reports whether the maintenance gate reports a pause now, and
+// records the observation for firstCheckAfterPause. The clock is read
+// only when a gate is wired.
+func (s *Scheduler) paused() bool {
+	_, p := s.gateNow()
+	return p
+}
+
+// gateNow is paused that also returns the time it read. The time is
+// zero when no gate is wired.
+func (s *Scheduler) gateNow() (time.Time, bool) {
+	if s.maintenance == nil {
+		return time.Time{}, false
+	}
+	now := s.now()
+	if !s.maintenance.Paused(now) {
+		return now, false
+	}
+	s.ObservePause(now)
+	return now, true
+}
+
+// pausedSince reports whether a maintenance pause started at or after
+// at: one that began, and maybe already ended, after the tick's own
+// gate saw none. False when no gate is wired.
+func (s *Scheduler) pausedSince(at time.Time) bool {
+	if s.maintenance == nil {
+		return false
+	}
+	start := s.maintenance.LastPauseStart()
+	return !start.IsZero() && !start.Before(at)
+}
+
+// skipPost reports whether a pause in effect now holds back a direct
+// post of an event committed before it. Opens and Reminders are held:
+// the first check after the pause announces a never-announced incident
+// again, and the next reminder follows its interval. A Resolve is
+// posted, so a message already in the channel never stays down.
+func (s *Scheduler) skipPost(ev *alert.Event) bool {
+	if ev.Type == alert.EventResolve {
+		return false
+	}
+	return s.paused()
+}
+
+// ObservePause records that a maintenance pause was in effect at at.
+// Ticks record every pause they see; the wiring also calls it when a
+// pause starts, so a pause shorter than every monitor's interval still
+// counts for firstCheckAfterPause.
+func (s *Scheduler) ObservePause(at time.Time) {
+	n := at.UnixNano()
+	for {
+		cur := s.pauseSeen.Load()
+		if n <= cur || s.pauseSeen.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+// firstCheckAfterPause reports whether the row's last committed check
+// predates the latest observed maintenance pause, or the start of the
+// newest pause the gate knows of. The gate's answer covers a pause no
+// tick saw, including one from before this process started.
+func (s *Scheduler) firstCheckAfterPause(row store.MonitorRow) bool {
+	seen := s.pauseSeen.Load()
+	if s.maintenance != nil {
+		if start := s.maintenance.LastPauseStart(); !start.IsZero() && start.UnixNano() > seen {
+			seen = start.UnixNano()
+		}
+	}
+	return seen != 0 && row.LastCheckedAt != nil && row.LastCheckedAt.UnixNano() < seen
+}
+
+// skipPause moves a down row's reminder clock forward by the part of
+// the newest maintenance pause that falls after it, so the paused time
+// does not count toward the next reminder and the first check after
+// the pause sends no catch-up reminder (ADR-0020). The newest pause's
+// end is capped at now.
+//
+// It applies only while the row was last checked before that pause
+// started, which holds for the row's first committed check after the
+// pause alone: that commit writes last_checked_at after the pause, in
+// the same transaction as the shifted clock, so no later check shifts
+// it again, before or after a restart. Only the newest pause is known.
+// An older pause the row sat through without a committed check counts
+// toward its reminder.
+func (s *Scheduler) skipPause(prev alert.State, row store.MonitorRow, now time.Time) alert.State {
+	if s.maintenance == nil || row.LastCheckedAt == nil {
+		return prev
+	}
+	start, end := s.maintenance.LastPauseSpan()
+	if start.IsZero() || !row.LastCheckedAt.Before(start) {
+		return prev
+	}
+	if end.After(now) {
+		end = now
+	}
+	return prev.SkipSpan(start, end)
+}
+
+// maintenanceTick ends a tick gated by the maintenance pause. It
+// records only the check metric.
+func (s *Scheduler) maintenanceTick(p Plan, took time.Duration) error {
+	if s.metrics != nil {
+		s.metrics.ObserveCheck(p.Slug, "maintenance", took)
 	}
 	return nil
 }
@@ -650,6 +869,9 @@ func neverAnnounced(row store.MonitorRow) bool {
 // beats critical — even a critical monitor stays silent while its parent
 // holds it, so this applies regardless of p.Critical.
 func (s *Scheduler) pause(ctx context.Context, p Plan, took time.Duration) error {
+	if s.paused() {
+		return s.maintenanceTick(p, took)
+	}
 	if s.metrics != nil {
 		s.metrics.ObserveCheck(p.Slug, "paused", took)
 	}
@@ -657,8 +879,12 @@ func (s *Scheduler) pause(ctx context.Context, p Plan, took time.Duration) error
 }
 
 // hold marks a child temporary-paused and pulls it out of its channel's
-// dispatcher state, as pause does, without recording a check.
+// dispatcher state, as pause does, without recording a check. It writes
+// nothing while a maintenance pause is in effect.
 func (s *Scheduler) hold(ctx context.Context, p Plan) error {
+	if s.paused() {
+		return nil
+	}
 	if s.groupSink != nil && p.ChannelSlug != "" {
 		s.groupSink.Pause(ctx, p.ChannelSlug, p.Slug, s.now())
 	}

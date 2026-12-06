@@ -44,6 +44,13 @@ type Metrics struct {
 	SelfDegraded        prometheus.Gauge
 	SelfDegradedEntries prometheus.Counter
 
+	// Global maintenance pause (ADR-0020). MaintenanceActive is 1 while a
+	// pause is in effect; MaintenanceUntilSeconds is its end time in Unix
+	// seconds, 0 when none is. A Prometheus rule on them catches a pause
+	// that runs long.
+	MaintenanceActive       prometheus.Gauge
+	MaintenanceUntilSeconds prometheus.Gauge
+
 	// AM-scoped counters (ADR-0005). Kept distinct from SlackPostTotal
 	// so dashboards can separate AM-driven volume from monitor-driven
 	// volume even though both ultimately hit the same Slack channel.
@@ -148,6 +155,14 @@ func New() *Metrics {
 			Name: "toggle_monitor_self_degraded_entries_total",
 			Help: "Number of times the monitor entered self-health degraded mode.",
 		}),
+		MaintenanceActive: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "toggle_monitor_maintenance_active",
+			Help: "1 while a global maintenance pause is in effect (ADR-0020), 0 otherwise.",
+		}),
+		MaintenanceUntilSeconds: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "toggle_monitor_maintenance_until_seconds",
+			Help: "Unix time at which the active maintenance pause ends, 0 when none is active.",
+		}),
 		AMWebhookRequestTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "toggle_monitor_am_webhook_request_total",
 			Help: "Alertmanager webhook deliveries, partitioned by result " +
@@ -205,6 +220,8 @@ func New() *Metrics {
 		m.Issues,
 		m.SelfDegraded,
 		m.SelfDegradedEntries,
+		m.MaintenanceActive,
+		m.MaintenanceUntilSeconds,
 		m.AMWebhookRequestTotal,
 		m.AMAlertProcessedTotal,
 		m.AMSlackPostTotal,
@@ -276,6 +293,19 @@ func (m *Metrics) SetSelfDegraded(degraded bool) {
 // once each time the monitor enters degraded mode.
 func (m *Metrics) SelfDegradedEntry() {
 	m.SelfDegradedEntries.Inc()
+}
+
+// SetMaintenance sets the maintenance gauges (ADR-0020): active 1 and
+// until as Unix seconds while a pause is in effect, both 0 otherwise.
+// until is ignored when active is false.
+func (m *Metrics) SetMaintenance(active bool, until time.Time) {
+	if !active {
+		m.MaintenanceActive.Set(0)
+		m.MaintenanceUntilSeconds.Set(0)
+		return
+	}
+	m.MaintenanceActive.Set(1)
+	m.MaintenanceUntilSeconds.Set(float64(until.Unix()))
 }
 
 // SlackPost increments the per-Notify outcome counter. Implements the

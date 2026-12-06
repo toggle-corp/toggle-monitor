@@ -76,6 +76,12 @@ type liveGroup struct {
 // raw pool contents.
 type OnDemandParentProbe func(ctx context.Context, parentSlug string)
 
+// MaintenanceGate reports whether the global maintenance pause
+// (ADR-0020) is in effect at now. *maintenance.Manager satisfies it.
+type MaintenanceGate interface {
+	Paused(now time.Time) bool
+}
+
 // ParentPosted reports whether the per-monitor sink posted an uptime
 // parent for the monitor's incident that opened at openedAt and still
 // holds its thread ref. The failed-delivery mark also covers a parent
@@ -98,6 +104,7 @@ type Manager struct {
 	burstThreshold int
 	burstWindow    time.Duration
 	groupMention   string // "" | "channel" | "here" | "none"
+	maintenance    MaintenanceGate
 	log            *slog.Logger
 	now            func() time.Time
 
@@ -106,6 +113,8 @@ type Manager struct {
 	channels    map[string]*channelState // dispatcher state per channel
 	resolved    map[string]time.Time     // slug → OpenedAt of the incident its latest recovery ended
 	lastSweptAt time.Time                // last removed-member sweep
+	pausedSince time.Time                // first evaluator pass of the current maintenance pause; zero outside one
+	pauseCredit time.Duration            // paused span of a restored, already-ended window not yet applied to digest clocks
 }
 
 // Options configures a Manager.
@@ -120,6 +129,7 @@ type Options struct {
 	BurstThreshold      int                 // promote at-or-above this many monitors down in BurstWindow; 0 disables group-mode
 	BurstWindow         time.Duration       // rolling window the burst count spans; <=0 → 5m, floored at PendingWait
 	GroupMention        string              // "channel"|"here"|"none"; "" → no broadcast marker injected
+	Maintenance         MaintenanceGate     // global maintenance pause (ADR-0020); nil → never paused
 	Logger              *slog.Logger
 	Now                 func() time.Time
 }
@@ -170,6 +180,7 @@ func New(opts Options) *Manager {
 		burstThreshold: opts.BurstThreshold,
 		burstWindow:    bw,
 		groupMention:   opts.GroupMention,
+		maintenance:    opts.Maintenance,
 		log:            log,
 		now:            now,
 		groups:         map[string]*liveGroup{},
@@ -530,8 +541,42 @@ func (m *Manager) RunEvaluator(ctx context.Context, interval time.Duration) {
 // channel whose pending or orphan-resolve pool may have expired. The
 // pending pass runs first because expirePending can promote a pool to a
 // brand-new group that this same tick should then advance.
+//
+// While a maintenance pause is in effect the pass does nothing but drop
+// pooled, never-announced Opens (see DropUnannounced): no pending
+// expiry, promotion, on-demand parent probe, orphan flush, sweep,
+// digest update or reminder. The pause is re-read before each phase
+// that posts and before each channel's posts within it, so a pause that
+// starts mid-pass stops it there. The first pass after a pause pushes
+// every live digest's heartbeat and reminder clocks forward by the
+// paused span, so the pause neither fires a catch-up reminder nor
+// counts toward the next one; RestorePause carries that span across a
+// restart.
 func (m *Manager) evaluateAll(ctx context.Context) {
 	now := m.now()
+	if m.paused(now) {
+		m.mu.Lock()
+		if m.pausedSince.IsZero() {
+			m.pausedSince = now
+		}
+		n := m.dropUnannouncedLocked()
+		m.mu.Unlock()
+		if n > 0 {
+			m.log.Info("maintenance: dropped never-announced pending opens", "count", n)
+		}
+		return
+	}
+	m.mu.Lock()
+	if !m.pausedSince.IsZero() || m.pauseCredit > 0 {
+		d := m.pauseCredit
+		if !m.pausedSince.IsZero() {
+			d += now.Sub(m.pausedSince)
+		}
+		m.deferGroupClocksLocked(d)
+		m.pausedSince = time.Time{}
+		m.pauseCredit = 0
+	}
+	m.mu.Unlock()
 
 	// 1. Pending-pool expiry pass.
 	m.mu.Lock()
@@ -551,6 +596,10 @@ func (m *Manager) evaluateAll(ctx context.Context) {
 	}
 	m.mu.Unlock()
 
+	if m.pausedNow() {
+		return
+	}
+
 	// 2. Orphan-resolve pass. One channel at a time, each pool is taken
 	//    under the lock just before it posts and posted outside it. A
 	//    pool waiting behind another channel's post stays in place, so a
@@ -565,6 +614,11 @@ func (m *Manager) evaluateAll(ctx context.Context) {
 	m.mu.Unlock()
 	sort.Strings(orphanChannels)
 	for _, ch := range orphanChannels {
+		// A pause that starts mid-pass leaves the remaining pools in
+		// place; they flush after it.
+		if m.pausedNow() {
+			return
+		}
 		m.mu.Lock()
 		cs := m.channels[ch]
 		if cs == nil || len(cs.orphans) == 0 || now.Before(cs.orphansDue) {
@@ -590,6 +644,10 @@ func (m *Manager) evaluateAll(ctx context.Context) {
 		m.SweepRecovered(ctx, now)
 	}
 
+	if m.pausedNow() {
+		return
+	}
+
 	// 4. Group evaluator pass.
 	m.mu.Lock()
 	channels := make([]string, 0, len(m.groups))
@@ -600,6 +658,11 @@ func (m *Manager) evaluateAll(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, ch := range channels {
+		// A pause that starts mid-pass leaves the remaining digests
+		// unevaluated, their clocks untouched.
+		if m.pausedNow() {
+			return
+		}
 		m.mu.Lock()
 		lg := m.groups[ch]
 		if lg == nil {
@@ -618,6 +681,104 @@ func (m *Manager) evaluateAll(ctx context.Context) {
 			m.retireGroupChannel(ch)
 		}
 		m.mu.Unlock()
+	}
+}
+
+// RestorePause hands the evaluator a maintenance window the previous
+// process exited inside, so the digest clocks it reattached shift by
+// the paused span as they would have in that process. Call it after
+// Reattach and before RunEvaluator.
+//
+// The previous process shifts clocks on its first pass after a pause,
+// so a window it saw end needs nothing here; only a window still
+// active in the database at startup does. For one still active,
+// endedAt is nil and the shift runs from startedAt to the first pass
+// after the pause. For one that startup ended as expired, the shift is
+// its span, startedAt to endedAt, applied on the next pass.
+func (m *Manager) RestorePause(startedAt time.Time, endedAt *time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if endedAt == nil {
+		if m.pausedSince.IsZero() || startedAt.Before(m.pausedSince) {
+			m.pausedSince = startedAt
+		}
+		return
+	}
+	if d := endedAt.Sub(startedAt); d > 0 {
+		m.pauseCredit += d
+	}
+}
+
+// paused reports whether the maintenance gate reports a pause at now.
+func (m *Manager) paused(now time.Time) bool {
+	return m.maintenance != nil && m.maintenance.Paused(now)
+}
+
+// pausedNow is paused at the current time. The clock is read only when
+// a gate is wired.
+func (m *Manager) pausedNow() bool {
+	return m.maintenance != nil && m.maintenance.Paused(m.now())
+}
+
+// DropUnannounced empties every channel's pending pool without posting
+// and returns how many Opens it dropped. Called when a maintenance
+// pause starts (ADR-0020); the evaluator also calls it on every paused
+// pass, for an Open routed just as the pause began.
+//
+// A pooled Open is an incident committed to the monitors table that no
+// message was attempted for: the row has no thread ts and no
+// failed-delivery mark. Dropping it leaves exactly that state, which
+// the rest of the pipeline already handles. The monitor leaves the
+// burst count, and a channel left with no pool returns to
+// individual-mode. Its first failing check after the pause announces
+// the incident again as an Open (the scheduler's first-check-after-
+// pause rule), and a recovery posts nothing, as for any never-announced
+// incident. Digest members, the per-monitor notifier's claims and the
+// orphan-resolve pools are untouched: a message about each of those
+// was already attempted.
+func (m *Manager) DropUnannounced(ctx context.Context) int {
+	m.mu.Lock()
+	n := m.dropUnannouncedLocked()
+	m.mu.Unlock()
+	if n > 0 {
+		m.log.InfoContext(ctx, "maintenance: dropped never-announced pending opens", "count", n)
+	}
+	return n
+}
+
+// dropUnannouncedLocked is DropUnannounced without the lock or the
+// log. Caller holds m.mu.
+func (m *Manager) dropUnannouncedLocked() int {
+	n := 0
+	for _, cs := range m.channels {
+		if cs.mode != modePending {
+			continue
+		}
+		for slug := range cs.pending {
+			cs.forgetDown(slug)
+			n++
+		}
+		cs.mode = modeIndividual
+		cs.pending = nil
+		cs.pendingDue = time.Time{}
+	}
+	return n
+}
+
+// deferGroupClocksLocked pushes every live digest's heartbeat and
+// reminder clocks forward by d, the span of a maintenance pause. The
+// evaluator persists each group on its pass. Caller holds m.mu.
+func (m *Manager) deferGroupClocksLocked(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	for _, lg := range m.groups {
+		if !lg.g.LastFlushAt.IsZero() {
+			lg.g.LastFlushAt = lg.g.LastFlushAt.Add(d)
+		}
+		if !lg.g.LastReminderAt.IsZero() {
+			lg.g.LastReminderAt = lg.g.LastReminderAt.Add(d)
+		}
 	}
 }
 

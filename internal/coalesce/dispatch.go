@@ -564,11 +564,15 @@ func (m *Manager) expirePending(ctx context.Context, channel string, cs *channel
 	//    push-propagation has a chance to redact children that share a
 	//    failing parent. Skipped when no probe is wired or no parent is
 	//    shared by ≥2 pool entries.
+	//    No probe runs while a maintenance pause is in effect.
 	if m.parentProbe != nil {
 		hot := hotParents(cs.pending)
 		if len(hot) > 0 {
 			m.mu.Unlock()
 			for _, parent := range hot {
+				if m.pausedNow() {
+					break
+				}
 				m.parentProbe(ctx, parent)
 			}
 			m.mu.Lock()
@@ -581,6 +585,12 @@ func (m *Manager) expirePending(ctx context.Context, channel string, cs *channel
 				return
 			}
 		}
+	}
+
+	// A pause that started during this pass leaves the pool in place for
+	// the next paused pass to drop.
+	if m.pausedNow() {
+		return
 	}
 
 	pool := cs.pending
@@ -652,10 +662,41 @@ func (m *Manager) expirePending(ctx context.Context, channel string, cs *channel
 	cs.pending = nil
 	cs.pendingDue = time.Time{}
 	m.mu.Unlock()
-	for _, e := range entries {
+	for i, e := range entries {
+		// A maintenance pause that starts mid-flush stops it. The
+		// entries not posted go back to the state DropUnannounced
+		// leaves: never announced, out of the burst count, unowned.
+		if m.pausedNow() {
+			m.mu.Lock()
+			m.releaseUnposted(channel, entries[i:])
+			m.mu.Unlock()
+			break
+		}
 		m.flushSink(ctx, channel, e)
 	}
 	m.mu.Lock()
+}
+
+// releaseUnposted undoes a sub-threshold flush for entries whose Open
+// was not sent: each monitor leaves the burst count and the per-monitor
+// notifier's claim, as a pooled Open dropped by DropUnannounced does. A
+// monitor pooled again since keeps its new pool entry and burst stamp.
+// Caller holds m.mu.
+func (m *Manager) releaseUnposted(channel string, entries []Entry) {
+	cs := m.channels[channel]
+	if cs == nil {
+		return
+	}
+	for _, e := range entries {
+		slug := e.Member.Slug
+		if _, pooled := cs.pending[slug]; pooled {
+			continue
+		}
+		cs.forgetDown(slug)
+		delete(cs.individual, slug)
+	}
+	m.log.Info("maintenance: pause stopped an individual flush",
+		"channel", channel, "unposted", len(entries))
 }
 
 // hotParents identifies dependsOn targets shared by ≥2 entries in the

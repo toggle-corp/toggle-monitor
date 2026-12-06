@@ -27,16 +27,28 @@ type Source interface {
 	OpenIncidents(ctx context.Context) (int, error)
 }
 
+// MaintenanceGate reports whether the global maintenance pause
+// (ADR-0020) is in effect at now. *maintenance.Manager satisfies it.
+type MaintenanceGate interface {
+	Paused(now time.Time) bool
+}
+
 // Heartbeat is the periodic emitter. Owned by lifecycle.RunServe.
 type Heartbeat struct {
-	url      string
-	interval time.Duration
-	failMode bool
-	source   Source
-	http     *http.Client
-	log      *slog.Logger
-	now      func() time.Time
-	started  time.Time
+	url         string
+	interval    time.Duration
+	failMode    bool
+	source      Source
+	maintenance MaintenanceGate
+	http        *http.Client
+	log         *slog.Logger
+	now         func() time.Time
+	started     time.Time
+	// pausedAt is the last beat that saw a maintenance pause. The stall
+	// check measures from it as from a tick, so the paused period, in
+	// which no check completes, never counts toward a stall. Read and
+	// written only by beat.
+	pausedAt time.Time
 }
 
 // Options configures a Heartbeat.
@@ -45,7 +57,8 @@ type Options struct {
 	Interval            time.Duration
 	FailOnStalledWorker bool
 	Source              Source
-	HTTPClient          *http.Client // nil → 10s timeout default
+	Maintenance         MaintenanceGate // global maintenance pause; nil → never paused
+	HTTPClient          *http.Client    // nil → 10s timeout default
 	Logger              *slog.Logger
 	Now                 func() time.Time // override for tests; defaults to time.Now
 }
@@ -65,14 +78,15 @@ func New(opts Options) *Heartbeat {
 		hc = &http.Client{Timeout: 10 * time.Second}
 	}
 	return &Heartbeat{
-		url:      opts.URL,
-		interval: opts.Interval,
-		failMode: opts.FailOnStalledWorker,
-		source:   opts.Source,
-		http:     hc,
-		log:      log,
-		now:      now,
-		started:  now(),
+		url:         opts.URL,
+		interval:    opts.Interval,
+		failMode:    opts.FailOnStalledWorker,
+		source:      opts.Source,
+		maintenance: opts.Maintenance,
+		http:        hc,
+		log:         log,
+		now:         now,
+		started:     now(),
 	}
 }
 
@@ -117,8 +131,16 @@ func (h *Heartbeat) beat(ctx context.Context) {
 		}
 	}
 
+	// No check runs during a maintenance pause, so the stall check is
+	// skipped and the beat posts to the plain URL.
+	now := h.now()
+	paused := h.maintenance != nil && h.maintenance.Paused(now)
+	if paused {
+		h.pausedAt = now
+	}
+
 	url := h.url
-	if h.failMode && h.isStalled() {
+	if h.failMode && !paused && h.isStalled() {
 		url = h.url + "/fail"
 		h.log.Warn("heartbeat: worker appears stalled, posting to /fail",
 			"liveness_threshold", h.livenessThreshold(),
@@ -169,6 +191,10 @@ func (h *Heartbeat) post(ctx context.Context, url string, body any) error {
 // If LastTick is zero, the worker hasn't completed a tick yet — we
 // treat that as healthy until the same threshold has elapsed since
 // startup, so a slow first tick doesn't cause a spurious /fail.
+//
+// The last beat that saw a maintenance pause counts as a tick, so after
+// a pause the worker gets the same threshold to complete its first
+// check as it does after startup.
 func (h *Heartbeat) isStalled() bool {
 	threshold := h.livenessThreshold()
 	now := h.now()
@@ -176,6 +202,9 @@ func (h *Heartbeat) isStalled() bool {
 		return false
 	}
 	last := h.source.LastTick()
+	if h.pausedAt.After(last) {
+		last = h.pausedAt
+	}
 	if last.IsZero() {
 		return now.Sub(h.started) > threshold
 	}

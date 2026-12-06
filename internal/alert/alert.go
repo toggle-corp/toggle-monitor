@@ -56,6 +56,33 @@ type State struct {
 	LastReminderAt time.Time
 }
 
+// SkipSpan returns the state with its reminder clock moved forward by
+// the part of [from, to) that falls after the clock, so time inside
+// that span does not count toward the next reminder. The clock is
+// LastReminderAt, or OpenedAt when LastReminderAt is unset. A state
+// that is not down, has no clock, or whose clock sits at or after to
+// comes back unchanged.
+func (s State) SkipSpan(from, to time.Time) State {
+	if s.Status != StatusDown {
+		return s
+	}
+	clock := s.LastReminderAt
+	if clock.IsZero() {
+		clock = s.OpenedAt
+	}
+	if clock.IsZero() {
+		return s
+	}
+	if from.Before(clock) {
+		from = clock
+	}
+	if !to.After(from) {
+		return s
+	}
+	s.LastReminderAt = clock.Add(to.Sub(from))
+	return s
+}
+
 // EventType classifies an alert event for persistence.
 type EventType string
 

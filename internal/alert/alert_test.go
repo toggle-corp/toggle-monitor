@@ -175,3 +175,52 @@ func TestStatus_HoldsChildren(t *testing.T) {
 		}
 	}
 }
+
+// TestState_SkipSpan: the reminder clock moves forward by the part of
+// the span after it; anything not down, or a span wholly before the
+// clock, is unchanged.
+func TestState_SkipSpan(t *testing.T) {
+	down := alert.State{Status: alert.StatusDown, OpenedAt: t0, LastReminderAt: t0.Add(10 * time.Minute)}
+	cases := []struct {
+		name     string
+		state    alert.State
+		from, to time.Time
+		want     time.Time
+	}{
+		{"span after clock", down, t0.Add(20 * time.Minute), t0.Add(50 * time.Minute), t0.Add(40 * time.Minute)},
+		{"span straddles clock", down, t0, t0.Add(30 * time.Minute), t0.Add(30 * time.Minute)},
+		{"span before clock", down, t0, t0.Add(5 * time.Minute), t0.Add(10 * time.Minute)},
+		{"span ends at clock", down, t0, t0.Add(10 * time.Minute), t0.Add(10 * time.Minute)},
+		{"empty span", down, t0.Add(time.Hour), t0.Add(time.Hour), t0.Add(10 * time.Minute)},
+		{"no reminder yet uses opened_at", alert.State{Status: alert.StatusDown, OpenedAt: t0},
+			t0.Add(time.Hour), t0.Add(2 * time.Hour), t0.Add(time.Hour)},
+		{"up", alert.State{Status: alert.StatusUp}, t0, t0.Add(time.Hour), time.Time{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.state.SkipSpan(tc.from, tc.to)
+			if !got.LastReminderAt.Equal(tc.want) {
+				t.Errorf("LastReminderAt: got %s, want %s", got.LastReminderAt, tc.want)
+			}
+			if got.Status != tc.state.Status || !got.OpenedAt.Equal(tc.state.OpenedAt) {
+				t.Errorf("status or opened_at changed: %+v", got)
+			}
+		})
+	}
+}
+
+// TestApply_skipSpanDelaysReminder: a 30m span skipped after the last
+// reminder pushes a 20m reminder from t0+20m to t0+50m.
+func TestApply_skipSpanDelaysReminder(t *testing.T) {
+	prev := alert.State{Status: alert.StatusDown, OpenedAt: t0, LastReminderAt: t0}
+	shifted := prev.SkipSpan(t0.Add(15*time.Minute), t0.Add(45*time.Minute))
+	check := func(at time.Time) alert.Check {
+		return alert.Check{Outcome: alert.OutcomeFail, At: at, ReminderInterval: 20 * time.Minute}
+	}
+	if _, ev := alert.Apply(shifted, check(t0.Add(46*time.Minute))); ev != nil {
+		t.Errorf("reminder at t0+46m: %+v", ev)
+	}
+	if _, ev := alert.Apply(shifted, check(t0.Add(50*time.Minute))); ev == nil || ev.Type != alert.EventReminder {
+		t.Errorf("at t0+50m: got %+v, want a reminder", ev)
+	}
+}

@@ -35,6 +35,7 @@ func TestMetrics_exposesAllDocumentedSeries(t *testing.T) {
 	m.AMValueSourceRejected("slack", "value_rejected")
 	m.SetSelfDegraded(true)
 	m.SelfDegradedEntry()
+	m.SetMaintenance(true, time.Unix(1700003600, 0))
 
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/metrics", nil)
@@ -64,6 +65,8 @@ func TestMetrics_exposesAllDocumentedSeries(t *testing.T) {
 		"toggle_monitor_am_value_source_rejections_total",
 		"toggle_monitor_self_degraded",
 		"toggle_monitor_self_degraded_entries_total",
+		"toggle_monitor_maintenance_active",
+		"toggle_monitor_maintenance_until_seconds",
 		"go_goroutines",             // Go runtime collector
 		"process_cpu_seconds_total", // process collector
 	} {
@@ -91,6 +94,48 @@ func TestMetrics_observeCheck_recordsLabels(t *testing.T) {
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing series line %q in:\n%s", want, out)
+		}
+	}
+}
+
+// TestMetrics_setMaintenance: the gauges carry the pause end while one
+// is active and return to 0 when it ends.
+func TestMetrics_setMaintenance(t *testing.T) {
+	m := observability.New()
+	scrape := func() string {
+		rr := httptest.NewRecorder()
+		m.Handler().ServeHTTP(rr, httptest.NewRequest("GET", "/metrics", nil))
+		return rr.Body.String()
+	}
+
+	for _, want := range []string{
+		"toggle_monitor_maintenance_active 0",
+		"toggle_monitor_maintenance_until_seconds 0",
+	} {
+		if out := scrape(); !strings.Contains(out, want) {
+			t.Errorf("before any pause: missing %q", want)
+		}
+	}
+
+	m.SetMaintenance(true, time.Unix(1700003600, 0))
+	out := scrape()
+	for _, want := range []string{
+		"toggle_monitor_maintenance_active 1",
+		"toggle_monitor_maintenance_until_seconds 1.7000036e+09",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("paused: missing %q in:\n%s", want, out)
+		}
+	}
+
+	m.SetMaintenance(false, time.Unix(1700003600, 0))
+	out = scrape()
+	for _, want := range []string{
+		"toggle_monitor_maintenance_active 0",
+		"toggle_monitor_maintenance_until_seconds 0",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("ended: missing %q", want)
 		}
 	}
 }

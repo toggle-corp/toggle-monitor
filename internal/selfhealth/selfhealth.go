@@ -31,11 +31,28 @@ type Config struct {
 	MinMonitors int
 }
 
+// MaintenanceGate reports whether the global maintenance pause
+// (ADR-0020) is in effect at now. *maintenance.Manager satisfies it.
+type MaintenanceGate interface {
+	Paused(now time.Time) bool
+}
+
+// Option configures a Detector.
+type Option func(*Detector)
+
+// WithMaintenance wires the global maintenance pause (ADR-0020). While
+// it reports a pause, Report ignores outcomes and Decide decides
+// nothing, so the notifier stays quiet. nil means never paused.
+func WithMaintenance(g MaintenanceGate) Option {
+	return func(d *Detector) { d.maintenance = g }
+}
+
 // Detector is the concurrency-safe self-health aggregator. Ticks run in
 // parallel scheduler goroutines and all call Report; the single
 // evaluator goroutine calls Decide.
 type Detector struct {
-	cfg Config
+	cfg         Config
+	maintenance MaintenanceGate
 
 	mu       sync.Mutex
 	degraded bool
@@ -56,17 +73,32 @@ type Detector struct {
 }
 
 // New builds a Detector from cfg.
-func New(cfg Config) *Detector {
-	return &Detector{
+func New(cfg Config, opts ...Option) *Detector {
+	d := &Detector{
 		cfg:     cfg,
 		dnsLast: map[string]time.Time{},
 	}
+	for _, o := range opts {
+		o(d)
+	}
+	return d
+}
+
+// paused reports whether the maintenance gate reports a pause at now.
+func (d *Detector) paused(now time.Time) bool {
+	return d.maintenance != nil && d.maintenance.Paused(now)
 }
 
 // Report records one tick outcome. success is true iff the probe
 // succeeded; kind is the classified failure (probe.FailKindNone on
 // success). Safe to call from many goroutines concurrently.
+//
+// An outcome reported during a maintenance pause is ignored: the
+// scheduler records nothing about uptime while paused.
 func (d *Detector) Report(slug string, kind probe.FailKind, success bool, at time.Time) {
+	if d.paused(at) {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if success {
@@ -111,13 +143,30 @@ type Decision struct {
 	// whole blind window. Meaningful only on the Exited pass; zero
 	// otherwise. Feeds the close notice's "N checks suppressed" summary.
 	Suppressed int
+	// Paused is true on a pass made during a maintenance pause. Such a
+	// pass enters, exits and commits nothing; the caller posts nothing,
+	// including the retry of an open notice that has not landed yet.
+	Paused bool
 }
 
 // Decide runs one enter/exit evaluation pass at time now and returns the
 // resulting Decision. Called once per window by the central evaluator.
+//
+// During a maintenance pause Decide discards every held provisional, so
+// none is committed after the pause and none counts toward a trip on
+// the first pass after it, and leaves the degraded state as it is. A
+// degraded episode open across a pause closes on the normal exit
+// condition once probes run again, and its open notice is owed that
+// close.
 func (d *Detector) Decide(now time.Time) Decision {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.paused(now) {
+		// While degraded, Report already counted each of these in
+		// suppressed.
+		d.dnsLast = map[string]time.Time{}
+		return Decision{Paused: true}
+	}
 	d.pruneLocked(now)
 
 	var dec Decision
