@@ -197,6 +197,13 @@ const testTokenEnv = "ALERTMANAGER_WEBHOOK_TOKEN_TEST"
 // testBearer` headers.
 func newHandler(t *testing.T, am *config.AlertmanagerConfig) *harness {
 	t.Helper()
+	return newHandlerWith(t, am, nil)
+}
+
+// newHandlerWith is newHandler with a hook that adjusts the options
+// before the handler is built.
+func newHandlerWith(t *testing.T, am *config.AlertmanagerConfig, adjust func(*alertmanager.HandlerOptions)) *harness {
+	t.Helper()
 	t.Setenv(testTokenEnv, testBearer)
 	am.Endpoint.TokenEnv = testTokenEnv
 
@@ -205,7 +212,7 @@ func newHandler(t *testing.T, am *config.AlertmanagerConfig) *harness {
 	client := slack.NewClient(slack.WithBaseURL(srv.URL))
 	obs := &recordingObserver{}
 
-	h, err := alertmanager.NewHandler(alertmanager.HandlerOptions{
+	opts := alertmanager.HandlerOptions{
 		Config:      am,
 		Repo:        repo,
 		SlackClient: client,
@@ -222,7 +229,11 @@ func newHandler(t *testing.T, am *config.AlertmanagerConfig) *harness {
 		Now:        func() time.Time { return time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC) },
 		Observer:   obs,
 		PublicBase: "https://monitor.example.test",
-	})
+	}
+	if adjust != nil {
+		adjust(&opts)
+	}
+	h, err := alertmanager.NewHandler(opts)
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}

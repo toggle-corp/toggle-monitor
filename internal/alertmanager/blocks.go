@@ -35,6 +35,14 @@ type AMOpenInput struct {
 	BodyMaxChars int      // hard cap on summary length; 0 → DefaultBodyMaxChars
 	Receiver     string   // payload envelope field, displayed in footer
 	ExternalURL  string   // payload envelope field, displayed in footer (host only)
+	// HeldAt is when the receiver held the alert during a maintenance
+	// pause (ADR-0020). Non-zero adds a "fired during maintenance"
+	// banner between title and body.
+	HeldAt time.Time
+	// CriticalDuringHold marks a critical alert whose parent posted
+	// while a maintenance hold was active. True adds a "Critical: posted
+	// during maintenance" note between title and body.
+	CriticalDuringHold bool
 }
 
 // AMResolveInput carries everything the resolve-edit and resolve-reply
@@ -57,7 +65,7 @@ func BuildAMOpen(in AMOpenInput) slack.Message {
 	title := amTitle(in, severityEmoji(in.Alert), "")
 	footer := amFooter(in, "" /*resolveStamp*/)
 	return slack.Message{
-		Blocks: amBlocks(title, "" /*banner*/, bodyText(in), footer),
+		Blocks: amBlocks(title, maintenanceNotes(in), bodyText(in), footer),
 	}
 }
 
@@ -71,8 +79,12 @@ func BuildAMResolveEdit(in AMResolveInput) slack.Message {
 		slack.FormatDate(in.ResolvedAt),
 		formatDowntime(in.Downtime))
 	footer := amFooter(in.AMOpenInput, stamp)
+	banner := in.Banner
+	if banner == "" {
+		banner = maintenanceNotes(in.AMOpenInput)
+	}
 	return slack.Message{
-		Blocks: amBlocks(title, in.Banner, bodyText(in.AMOpenInput), footer),
+		Blocks: amBlocks(title, banner, bodyText(in.AMOpenInput), footer),
 	}
 }
 
@@ -131,6 +143,34 @@ func plural(n int) string {
 }
 
 // -- internals --------------------------------------------------------
+
+// criticalDuringHoldNote is the note on a critical alert's parent that
+// posted while a maintenance hold was active.
+const criticalDuringHoldNote = "🚨 Critical: posted during maintenance"
+
+// maintenanceNotes renders the maintenance context line of a parent:
+// the held note, the critical note, both joined, or "".
+func maintenanceNotes(in AMOpenInput) string {
+	var notes []string
+	if b := maintenanceBanner(in.HeldAt); b != "" {
+		notes = append(notes, b)
+	}
+	if in.CriticalDuringHold {
+		notes = append(notes, criticalDuringHoldNote)
+	}
+	return strings.Join(notes, "  ·  ")
+}
+
+// maintenanceBanner renders the note on a parent held during a
+// maintenance pause, or "" for a zero heldAt. The time is a Slack date
+// token, so each viewer sees their own local HH:MM, with a UTC fallback.
+func maintenanceBanner(heldAt time.Time) string {
+	if heldAt.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf("🛠️ Fired during maintenance at <!date^%d^{time} {date_short_pretty}|%s>",
+		heldAt.Unix(), heldAt.UTC().Format("15:04 UTC, 2006-01-02"))
+}
 
 // severityEmoji picks the lead emoji from labels["severity"]. Unknown
 // or missing severity falls back to the siren.

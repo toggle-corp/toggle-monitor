@@ -507,6 +507,151 @@ func TestEvaluate_ignored_channelAndNotifyEmpty(t *testing.T) {
 	}
 }
 
+// --- Critical -----------------------------------------------------
+
+func TestEvaluate_noCritical_resolvesFalse(t *testing.T) {
+	rules := []config.AlertmanagerMatchRule{rootRule("ops-default")}
+	got := alertmanager.Evaluate(rules, alert(map[string]string{"alertname": "X"}), alertmanager.Envelope{}, alertmanager.Env{})
+	if got.Critical {
+		t.Error("Critical: got true, want false")
+	}
+	if strings.Contains(got.RuleChain, "[critical]") {
+		t.Errorf("RuleChain: %q should not contain [critical]", got.RuleChain)
+	}
+}
+
+func TestEvaluate_criticalTrue_setsCriticalAndAnnotatesChain(t *testing.T) {
+	rules := []config.AlertmanagerMatchRule{
+		rootRule("ops-default"),
+		{
+			When:     &config.AlertmanagerMatchWhen{Alertname: "UPS*"},
+			Critical: boolPtr(true),
+		},
+	}
+	got := alertmanager.Evaluate(rules, alert(map[string]string{"alertname": "UPSOnBattery"}), alertmanager.Envelope{}, alertmanager.Env{})
+	if !got.Critical {
+		t.Fatal("Critical: got false, want true")
+	}
+	if got.Channel != "ops-default" {
+		t.Errorf("Channel: got %q, want ops-default (critical: does not change routing)", got.Channel)
+	}
+	if want := "match[0] → match[1] (alertname=UPS*) [critical]"; got.RuleChain != want {
+		t.Errorf("RuleChain: got %q, want %q", got.RuleChain, want)
+	}
+}
+
+func TestEvaluate_critical_deepestWins(t *testing.T) {
+	rules := []config.AlertmanagerMatchRule{
+		rootRule("ops-default"),
+		{
+			When:     &config.AlertmanagerMatchWhen{Alertname: "UPS*"},
+			Critical: boolPtr(true),
+			Nested: []config.AlertmanagerMatchRule{
+				{
+					When:     &config.AlertmanagerMatchWhen{Labels: map[string]string{"severity": "info"}},
+					Critical: boolPtr(false),
+				},
+			},
+		},
+	}
+	info := alertmanager.Evaluate(rules,
+		alert(map[string]string{"alertname": "UPSSelfTest", "severity": "info"}),
+		alertmanager.Envelope{}, alertmanager.Env{})
+	if info.Critical {
+		t.Error("deeper critical: false should win over the parent's true")
+	}
+	if strings.Contains(info.RuleChain, "[critical]") {
+		t.Errorf("RuleChain: %q should not contain [critical]", info.RuleChain)
+	}
+
+	page := alertmanager.Evaluate(rules,
+		alert(map[string]string{"alertname": "UPSOnBattery", "severity": "page"}),
+		alertmanager.Envelope{}, alertmanager.Env{})
+	if !page.Critical {
+		t.Error("nested rule missed, so the parent's critical: true should apply")
+	}
+}
+
+func TestEvaluate_critical_deeperTrueOverridesRootFalse(t *testing.T) {
+	root := rootRule("ops-default")
+	root.Critical = boolPtr(false)
+	rules := []config.AlertmanagerMatchRule{
+		root,
+		{
+			When: &config.AlertmanagerMatchWhen{Alertname: "UPS*"},
+			Nested: []config.AlertmanagerMatchRule{
+				{When: &config.AlertmanagerMatchWhen{Labels: map[string]string{"site": "dc1"}}, Critical: boolPtr(true)},
+			},
+		},
+	}
+	got := alertmanager.Evaluate(rules,
+		alert(map[string]string{"alertname": "UPSOnBattery", "site": "dc1"}),
+		alertmanager.Envelope{}, alertmanager.Env{})
+	if !got.Critical {
+		t.Fatal("Critical: got false, want true")
+	}
+	if want := "match[0] → match[1] (alertname=UPS*) → match[1].nested[0] (labels.site=dc1) [critical]"; got.RuleChain != want {
+		t.Errorf("RuleChain: got %q, want %q", got.RuleChain, want)
+	}
+}
+
+func TestEvaluate_ignoreWinsOverCritical(t *testing.T) {
+	rules := []config.AlertmanagerMatchRule{
+		rootRule("ops-default"),
+		{
+			When:     &config.AlertmanagerMatchWhen{Alertname: "UPS*"},
+			Critical: boolPtr(true),
+			Nested: []config.AlertmanagerMatchRule{
+				{When: &config.AlertmanagerMatchWhen{Labels: map[string]string{"env": "lab"}}, Ignore: boolPtr(true)},
+			},
+		},
+	}
+	got := alertmanager.Evaluate(rules,
+		alert(map[string]string{"alertname": "UPSOnBattery", "env": "lab"}),
+		alertmanager.Envelope{}, alertmanager.Env{})
+	if !got.Ignored {
+		t.Fatal("Ignored: got false, want true")
+	}
+	if got.Critical {
+		t.Error("Critical: an ignored alert must not resolve critical")
+	}
+	if strings.Contains(got.RuleChain, "[critical]") || !strings.Contains(got.RuleChain, "[ignored]") {
+		t.Errorf("RuleChain: %q should show [ignored] and not [critical]", got.RuleChain)
+	}
+
+	// Same rule carrying both: ignore still wins.
+	both := []config.AlertmanagerMatchRule{
+		rootRule("ops-default"),
+		{When: &config.AlertmanagerMatchWhen{Alertname: "UPS*"}, Critical: boolPtr(true), Ignore: boolPtr(true)},
+	}
+	got = alertmanager.Evaluate(both, alert(map[string]string{"alertname": "UPSOnBattery"}), alertmanager.Envelope{}, alertmanager.Env{})
+	if !got.Ignored || got.Critical {
+		t.Errorf("same-rule ignore+critical: got Ignored=%v Critical=%v, want true/false", got.Ignored, got.Critical)
+	}
+}
+
+func TestEvaluate_finalHaltsBeforeLaterCriticalRule(t *testing.T) {
+	rules := []config.AlertmanagerMatchRule{
+		rootRule("ops-default"),
+		{When: &config.AlertmanagerMatchWhen{Alertname: "UPS*"}, Final: true},
+		{When: &config.AlertmanagerMatchWhen{Alertname: "UPS*"}, Critical: boolPtr(true)},
+	}
+	got := alertmanager.Evaluate(rules, alert(map[string]string{"alertname": "UPSOnBattery"}), alertmanager.Envelope{}, alertmanager.Env{})
+	if got.Critical {
+		t.Error("a critical: rule after a final: hit must not apply")
+	}
+
+	// critical: on the final rule itself applies.
+	rules[1].Critical = boolPtr(true)
+	got = alertmanager.Evaluate(rules, alert(map[string]string{"alertname": "UPSOnBattery"}), alertmanager.Envelope{}, alertmanager.Env{})
+	if !got.Critical {
+		t.Error("critical: on the final rule should apply")
+	}
+	if want := "match[0] → match[1] (alertname=UPS*) [final] [critical]"; got.RuleChain != want {
+		t.Errorf("RuleChain: got %q, want %q", got.RuleChain, want)
+	}
+}
+
 // --- Rule chain rendering -----------------------------------------
 
 func TestEvaluate_ruleChain_singleRoot(t *testing.T) {

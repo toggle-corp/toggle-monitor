@@ -23,9 +23,11 @@ type Envelope struct {
 // rendered RuleChain feeds the am_alerts.rule_chain debug column;
 // Channel + Notify drive the Slack post. When Ignored is true the
 // post is suppressed and Channel/Notify are not meaningful — callers
-// record an "am-ignored" row instead.
+// record an "am-ignored" row instead. Critical is the resolved
+// critical: directive; it is always false for an ignored alert.
 type Resolved struct {
 	Ignored   bool
+	Critical  bool
 	Channel   string
 	Notify    []string
 	RuleChain string
@@ -56,18 +58,17 @@ func Evaluate(rules []config.AlertmanagerMatchRule, alert Alert, envelope Envelo
 	vr := newValueResolver(alert, env)
 	stack, chain, final := walkRules(rules, alert, envelope, vr)
 
-	// Deepest-wins ignore resolution across the matched stack.
-	ignored := false
-	ignoreIdx := -1
-	for i, layer := range stack {
-		if layer.ignore != nil {
-			ignored = *layer.ignore
-			ignoreIdx = i
-		}
-	}
-	// Annotate the ignoring step in the chain.
-	if ignored && ignoreIdx >= 0 && ignoreIdx < len(chain.steps) {
+	// Deepest-wins ignore and critical resolution across the matched
+	// stack.
+	ignored, ignoreIdx := resolveDirective(stack, func(e stackEntry) *bool { return e.ignore })
+	critical, criticalIdx := resolveDirective(stack, func(e stackEntry) *bool { return e.critical })
+	// Annotate the deciding step in the chain. An ignored alert never
+	// posts, so its critical directive is not shown.
+	switch {
+	case ignored && ignoreIdx < len(chain.steps):
 		chain.steps[ignoreIdx] += " [ignored]"
+	case critical && criticalIdx < len(chain.steps):
+		chain.steps[criticalIdx] += " [critical]"
 	}
 
 	res := Resolved{
@@ -80,17 +81,32 @@ func Evaluate(rules []config.AlertmanagerMatchRule, alert Alert, envelope Envelo
 		res.Ignored = true
 		return res
 	}
+	res.Critical = critical
 	cfg := resolveStack(stack)
 	res.Channel = cfg.Slack
 	res.Notify = cfg.Notify.Values
 	return res
 }
 
-// stackEntry pairs a rule's config with its ignore directive so the
-// resolver can apply both in stack order.
+// stackEntry pairs a rule's config with its ignore and critical
+// directives so the resolver can apply them in stack order.
 type stackEntry struct {
-	cfg    config.AlertmanagerMatchConfig
-	ignore *bool
+	cfg      config.AlertmanagerMatchConfig
+	ignore   *bool
+	critical *bool
+}
+
+// resolveDirective returns the deepest set value of one rule-level
+// bool directive across the stack and the index of the layer that set
+// it. An unset directive resolves to (false, -1).
+func resolveDirective(stack []stackEntry, get func(stackEntry) *bool) (bool, int) {
+	val, idx := false, -1
+	for i, layer := range stack {
+		if v := get(layer); v != nil {
+			val, idx = *v, i
+		}
+	}
+	return val, idx
 }
 
 // ruleChain captures the ordered sequence of matched rule labels for
@@ -136,7 +152,7 @@ func walkRules(rules []config.AlertmanagerMatchRule, alert Alert, env Envelope, 
 }
 
 // visitRule applies one rule against (alert, env). If it matches it
-// pushes its config + ignore onto the stack, records its label in the
+// pushes its config + directives onto the stack, records its label in the
 // chain, recurses into its nested children, and then — if
 // final:true — signals the caller to halt the whole traversal.
 // Returns true when the traversal should halt.
@@ -161,7 +177,7 @@ func visitRule(
 	if r.Config != nil {
 		cfg = vr.apply(label, *r.Config)
 	}
-	*stack = append(*stack, stackEntry{cfg: cfg, ignore: r.Ignore})
+	*stack = append(*stack, stackEntry{cfg: cfg, ignore: r.Ignore, critical: r.Critical})
 
 	for j := range r.Nested {
 		nestedLabel := fmt.Sprintf("%s.nested[%d]", label, j)

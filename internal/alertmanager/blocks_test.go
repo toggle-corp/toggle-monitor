@@ -417,3 +417,80 @@ func TestBuildAMThrottleNotice_singleSectionBlock(t *testing.T) {
 		t.Errorf("expected throttle warning text in:\n%s", s)
 	}
 }
+
+// -- maintenance note ---------------------------------------------------
+
+func TestBuildAMOpen_heldAtAddsMaintenanceBanner(t *testing.T) {
+	in := openInput()
+	in.HeldAt = time.Date(2026, 6, 4, 14, 5, 0, 0, time.UTC)
+	out := alertmanager.BuildAMOpen(in)
+
+	contexts := blockTexts(t, out.Blocks, "context")
+	if len(contexts) != 2 {
+		t.Fatalf("expected banner + footer context blocks, got %d", len(contexts))
+	}
+	banner := contexts[0]
+	for _, want := range []string{"Fired during maintenance at", "<!date^1780581900^{time}", "14:05 UTC"} {
+		if !strings.Contains(banner, want) {
+			t.Errorf("banner missing %q in %q", want, banner)
+		}
+	}
+}
+
+func TestBuildAMOpen_noHeldAtNoBanner(t *testing.T) {
+	out := alertmanager.BuildAMOpen(openInput())
+	if strings.Contains(dump(t, out), "maintenance") {
+		t.Error("parent without HeldAt must not carry the maintenance note")
+	}
+}
+
+func TestBuildAMResolveEdit_keepsMaintenanceBanner(t *testing.T) {
+	in := alertmanager.AMResolveInput{AMOpenInput: openInput(), ResolvedAt: time.Now(), Downtime: time.Hour}
+	in.HeldAt = time.Date(2026, 6, 4, 14, 5, 0, 0, time.UTC)
+	if !strings.Contains(dump(t, alertmanager.BuildAMResolveEdit(in)), "Fired during maintenance at") {
+		t.Error("resolve edit of a held parent should keep the maintenance note")
+	}
+}
+
+func TestBuildAMOpen_criticalDuringHoldAddsNote(t *testing.T) {
+	in := openInput()
+	in.CriticalDuringHold = true
+	out := alertmanager.BuildAMOpen(in)
+
+	contexts := blockTexts(t, out.Blocks, "context")
+	if len(contexts) != 2 {
+		t.Fatalf("expected note + footer context blocks, got %d", len(contexts))
+	}
+	if contexts[0] != "🚨 Critical: posted during maintenance" {
+		t.Errorf("note: got %q", contexts[0])
+	}
+}
+
+func TestBuildAMOpen_heldAndCritical_shareOneContextLine(t *testing.T) {
+	in := openInput()
+	in.HeldAt = time.Date(2026, 6, 4, 14, 5, 0, 0, time.UTC)
+	in.CriticalDuringHold = true
+	contexts := blockTexts(t, alertmanager.BuildAMOpen(in).Blocks, "context")
+	if len(contexts) != 2 {
+		t.Fatalf("expected one notes line + footer, got %d context blocks", len(contexts))
+	}
+	for _, want := range []string{"Fired during maintenance at", "🚨 Critical: posted during maintenance"} {
+		if !strings.Contains(contexts[0], want) {
+			t.Errorf("notes line missing %q in %q", want, contexts[0])
+		}
+	}
+}
+
+func TestBuildAMResolveEdit_keepsCriticalNote(t *testing.T) {
+	in := alertmanager.AMResolveInput{AMOpenInput: openInput(), ResolvedAt: time.Now(), Downtime: time.Hour}
+	in.CriticalDuringHold = true
+	if !strings.Contains(dump(t, alertmanager.BuildAMResolveEdit(in)), "Critical: posted during maintenance") {
+		t.Error("resolve edit of a critical parent posted during a hold should keep the note")
+	}
+}
+
+func TestBuildAMOpen_notCriticalDuringHold_noCriticalNote(t *testing.T) {
+	if strings.Contains(dump(t, alertmanager.BuildAMOpen(openInput())), "Critical: posted") {
+		t.Error("parent outside a hold must not carry the critical note")
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -86,6 +87,22 @@ type Handler struct {
 	now              func() time.Time
 	log              *slog.Logger
 	observer         Observer
+	// hold is the maintenance gate (ADR-0020); nil never holds.
+	hold HoldGate
+	// fpLocks serializes the handling of one fingerprint across
+	// concurrent deliveries and the end-of-pause flush, so a row's
+	// "post or not" decision is made against its latest state.
+	fpLocks keyedMutex
+	// holdMu orders deliveries against Flush's listing. A delivery
+	// read-holds it from its hold check through its held-marker write
+	// or Slack call; Flush write-holds it around its own hold check and
+	// the listing, so every held write that passed the check is listed.
+	holdMu sync.RWMutex
+	// flushRetry is set when a Flush leaves rows unreleased after a
+	// failure a retry can fix; RunFlushRetry consumes it.
+	flushRetry atomic.Bool
+	// flushRetryInterval is RunFlushRetry's cadence.
+	flushRetryInterval time.Duration
 
 	// valueEnv carries the ADR-0013 annotation inputs. Namespaces is
 	// filled after construction by SetNamespaceAnnotationSource, because
@@ -127,6 +144,11 @@ type HandlerOptions struct {
 	Logger      *slog.Logger
 	Observer    Observer
 	PublicBase  string
+
+	// Hold is the maintenance gate. While Hold.HoldAM(now) is true,
+	// alerts are stored and nothing goes to Slack; Flush posts what was
+	// held. Nil never holds.
+	Hold HoldGate
 
 	// UserMapping is the reviewed-config roster an annotation-sourced
 	// notify entry is checked against (ADR-0013). Nil disables that
@@ -174,20 +196,22 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 	}
 
 	return &Handler{
-		cfg:              opts.Config,
-		expectedToken:    secret.SecretString(tok),
-		repo:             opts.Repo,
-		slackClient:      opts.SlackClient,
-		channels:         opts.Channels,
-		mentionResolver:  opts.Mentions,
-		limiter:          NewLimiter(opts.Config.RateLimit, now),
-		bodyMaxBytes:     defaultBodyMaxBytes,
-		slackTimeout:     defaultSlackTimeout,
-		batchConcurrency: defaultBatchConcurrency,
-		publicBase:       opts.PublicBase,
-		now:              now,
-		log:              log,
-		observer:         opts.Observer,
+		cfg:                opts.Config,
+		expectedToken:      secret.SecretString(tok),
+		repo:               opts.Repo,
+		slackClient:        opts.SlackClient,
+		channels:           opts.Channels,
+		mentionResolver:    opts.Mentions,
+		limiter:            NewLimiter(opts.Config.RateLimit, now),
+		bodyMaxBytes:       defaultBodyMaxBytes,
+		slackTimeout:       defaultSlackTimeout,
+		batchConcurrency:   defaultBatchConcurrency,
+		flushRetryInterval: defaultFlushRetryInterval,
+		publicBase:         opts.PublicBase,
+		now:                now,
+		log:                log,
+		observer:           opts.Observer,
+		hold:               opts.Hold,
 		valueEnv: Env{
 			KnownChannel: func(slug string) bool {
 				_, ok := opts.Channels(slug)
@@ -390,8 +414,11 @@ type alertOutcome struct {
 }
 
 // processAlert is the per-alert state machine: cascade resolve → channel
-// lookup → rate-limit check → firing or resolved branch. Returns the
-// outcome tally for the batch aggregator.
+// lookup → fingerprint lock → maintenance hold or rate-limit check →
+// firing or resolved branch. Returns the outcome tally for the batch
+// aggregator. A critical alert (resolved `critical: true`) skips the
+// hold and the rate limiter and posts live (ADR-0020); the decision
+// comes from this delivery's match result.
 //
 // At-most-twice semantics (ADR-0005): when an AM redelivery hits an
 // existing open row whose slack_ts is empty, we re-attempt the post.
@@ -436,33 +463,49 @@ func (h *Handler) processAlert(ctx context.Context, alert Alert, env Envelope, r
 		return alertOutcome{failed: 1}
 	}
 
-	allowed, justEngaged := h.limiter.Allow(resolved.Channel)
-	if !allowed {
-		if h.observer != nil {
-			h.observer.AMRateLimitDrop(resolved.Channel)
-			h.observer.AMAlertProcessed("drop", "rate_limited")
+	unlock := h.fpLocks.lock(alert.Fingerprint)
+	defer unlock()
+
+	// A critical delivery takes no holdMu. It writes no held marker, so
+	// Flush's listing has nothing to wait for, and a hold start need not
+	// drain it, since it posts during a hold anyway. The fingerprint
+	// lock still orders it against the flush of a row held before a rule
+	// change made the alert critical.
+	criticalDuringHold := false
+	if resolved.Critical {
+		criticalDuringHold = h.held()
+		if criticalDuringHold {
+			alog.Info("am.alert.critical_during_hold", "status", alert.Status, "rule_chain", resolved.RuleChain)
 		}
-		alog.Warn("am.alert.rate_limited", "channel", resolved.Channel)
-		if justEngaged {
-			// First drop in the engaged state: emit the warning
-			// immediately, then consume the accumulated drop counter
-			// via NoticeDue so its lastNotice timestamp resets — that's
-			// what gates subsequent NoticeDue calls during the
-			// noticeEvery window.
-			n := h.limiter.NoticeDue(resolved.Channel)
-			if n == 0 {
-				n = 1
+	} else {
+		// Read-held through the held-marker write or the Slack call, so a
+		// Flush that lists held rows waits for this delivery (see holdMu).
+		h.holdMu.RLock()
+		defer h.holdMu.RUnlock()
+
+		// A held delivery posts nothing, so it is decided before the rate
+		// limiter and consumes none of the channel's budget. The flush
+		// spends that budget when it posts.
+		if h.held() {
+			switch alert.Status {
+			case AlertStatusFiring:
+				return h.handleHeldFiring(ctx, alert, env, resolved, rawBody, alog)
+			case AlertStatusResolved:
+				return h.handleHeldResolved(ctx, alert, rawBody, alog)
 			}
-			h.postThrottleNotice(ctx, ch, resolved.Channel, n, alog)
-		} else if n := h.limiter.NoticeDue(resolved.Channel); n > 0 {
-			h.postThrottleNotice(ctx, ch, resolved.Channel, n, alog)
 		}
-		return alertOutcome{dropped: 1}
+
+		if !h.allowOrThrottle(ctx, ch, resolved.Channel, alog) {
+			if h.observer != nil {
+				h.observer.AMAlertProcessed("drop", "rate_limited")
+			}
+			return alertOutcome{dropped: 1}
+		}
 	}
 
 	switch alert.Status {
 	case AlertStatusFiring:
-		return h.handleFiring(ctx, alert, env, resolved, ch, rawBody, alog)
+		return h.handleFiring(ctx, alert, env, resolved, ch, rawBody, criticalDuringHold, alog)
 	case AlertStatusResolved:
 		return h.handleResolved(ctx, alert, env, resolved, ch, rawBody, alog)
 	default:
@@ -480,8 +523,10 @@ func (h *Handler) processAlert(ctx context.Context, alert Alert, env Envelope, r
 // — InsertOpenAMIncident returns inserted=false but the existing row's
 // slack_ts is empty — is the at-most-twice delivery edge described in
 // ADR-0005: AM redelivered, our process had crashed between DB-INSERT
-// and Slack-post the first time around. We re-post.
-func (h *Handler) handleFiring(ctx context.Context, alert Alert, env Envelope, resolved Resolved, ch slack.ChannelInfo, rawBody []byte, alog *slog.Logger) alertOutcome {
+// and Slack-post the first time around. We re-post. criticalDuringHold
+// marks a critical alert posted while a hold is active: the parent
+// carries the critical note and the row records hold_bypassed_at.
+func (h *Handler) handleFiring(ctx context.Context, alert Alert, env Envelope, resolved Resolved, ch slack.ChannelInfo, rawBody []byte, criticalDuringHold bool, alog *slog.Logger) alertOutcome {
 	in := store.AMIncidentInsert{
 		Fingerprint:    alert.Fingerprint,
 		Alertname:      alert.Labels["alertname"],
@@ -521,15 +566,21 @@ func (h *Handler) handleFiring(ctx context.Context, alert Alert, env Envelope, r
 	}
 
 	// Either fresh insert OR existing row missing slack_ts (mid-crash
-	// recovery). Build and post the parent.
+	// recovery, or a row held during a maintenance pause that the flush
+	// has not posted). Build and post the parent.
 	mentions := h.mentionResolver.Resolve(resolved.Notify)
-	msg := BuildAMOpen(AMOpenInput{
-		Alert:       alert,
-		Mentions:    mentions,
-		DetailURL:   h.detailURL(incident.ID),
-		Receiver:    env.Receiver,
-		ExternalURL: env.ExternalURL,
-	})
+	openIn := AMOpenInput{
+		Alert:              alert,
+		Mentions:           mentions,
+		DetailURL:          h.detailURL(incident.ID),
+		Receiver:           env.Receiver,
+		ExternalURL:        env.ExternalURL,
+		CriticalDuringHold: criticalDuringHold,
+	}
+	if incident.HeldAt.Valid {
+		openIn.HeldAt = incident.HeldAt.Time
+	}
+	msg := BuildAMOpen(openIn)
 
 	postCtx, cancel := context.WithTimeout(ctx, h.slackTimeout)
 	defer cancel()
@@ -552,6 +603,14 @@ func (h *Handler) handleFiring(ctx context.Context, alert Alert, env Envelope, r
 		// this fingerprint will see the existing row and skip the post.
 		alog.Warn("am.alert.update_slack_ref", "error", err)
 	}
+	if criticalDuringHold {
+		if err := h.repo.MarkAMHoldBypassed(ctx, incident.ID, h.now()); err != nil {
+			// Only the critical note on a later resolve edit depends on it.
+			alog.Warn("am.alert.mark_hold_bypassed", "error", err)
+		}
+	}
+	// A held row posted here is done; the flush must not post it again.
+	h.releaseIfHeld(ctx, incident, alog)
 	if h.observer != nil {
 		h.observer.AMSlackPost("success", "ok")
 		h.observer.AMAlertProcessed("success", "ok")
@@ -574,6 +633,25 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 	}
 
 	if incident == nil {
+		// A redelivered resolve (AM lost the 2xx, or a batch failed) for
+		// an alert whose resolve the hold already handled posts nothing:
+		// the flush owns that alert's Slack trail (ADR-0020).
+		handled, err := h.resolveHandledByHold(ctx, alert.Fingerprint)
+		if err != nil {
+			if h.observer != nil {
+				h.observer.AMAlertProcessed("fail", "db_read")
+			}
+			alog.Error("am.alert.db_read", "error", err)
+			return alertOutcome{failed: 1}
+		}
+		if handled {
+			if h.observer != nil {
+				h.observer.AMAlertProcessed("drop", "held_resolve_redelivery")
+			}
+			alog.Info("am.alert.held_resolve_redelivery")
+			return alertOutcome{dropped: 1}
+		}
+
 		// Late-resolve path: no open row on file. Post a standalone
 		// late-resolve message and increment the late-resolve counter.
 		// We do not persist a row for this (mirrors the "ignored alert"
@@ -619,6 +697,18 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 		alog.Warn("am.alert.event_append", "error", err)
 	}
 
+	// Held during a pause and never posted: the team never saw it fire,
+	// so its resolve posts nothing either, matching an alert that fired
+	// and resolved inside the window.
+	if incident.SlackTS == "" && incident.HeldAt.Valid && !incident.ReleasedAt.Valid {
+		h.releaseIfHeld(ctx, incident, alog)
+		if h.observer != nil {
+			h.observer.AMAlertProcessed("success", "held_resolved")
+		}
+		alog.Info("am.alert.held_resolved", "incident_id", incident.ID)
+		return alertOutcome{processed: 1}
+	}
+
 	// The parent lives in the channel the firing delivery resolved to,
 	// and routing can move between firing and resolve — a namespace
 	// re-annotated mid-incident (ADR-0013), or an informer that had not
@@ -646,11 +736,12 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 	}
 	resolveIn := AMResolveInput{
 		AMOpenInput: AMOpenInput{
-			Alert:       alert,
-			Mentions:    mentions,
-			DetailURL:   h.detailURL(incident.ID),
-			Receiver:    env.Receiver,
-			ExternalURL: env.ExternalURL,
+			Alert:              alert,
+			Mentions:           mentions,
+			DetailURL:          h.detailURL(incident.ID),
+			Receiver:           env.Receiver,
+			ExternalURL:        env.ExternalURL,
+			CriticalDuringHold: incident.HoldBypassedAt.Valid,
 		},
 		ResolvedAt: alert.EndsAt,
 		Downtime:   downtime,
@@ -721,6 +812,35 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 		h.observer.AMAlertProcessed("success", "ok")
 	}
 	return alertOutcome{processed: 1}
+}
+
+// allowOrThrottle consults the per-channel limiter. On a drop it
+// counts the drop and posts the throttle notice when one is due, then
+// returns false.
+func (h *Handler) allowOrThrottle(ctx context.Context, ch slack.ChannelInfo, channelSlug string, alog *slog.Logger) bool {
+	allowed, justEngaged := h.limiter.Allow(channelSlug)
+	if allowed {
+		return true
+	}
+	if h.observer != nil {
+		h.observer.AMRateLimitDrop(channelSlug)
+	}
+	alog.Warn("am.alert.rate_limited", "channel", channelSlug)
+	if justEngaged {
+		// First drop in the engaged state: emit the warning
+		// immediately, then consume the accumulated drop counter
+		// via NoticeDue so its lastNotice timestamp resets — that's
+		// what gates subsequent NoticeDue calls during the
+		// noticeEvery window.
+		n := h.limiter.NoticeDue(channelSlug)
+		if n == 0 {
+			n = 1
+		}
+		h.postThrottleNotice(ctx, ch, channelSlug, n, alog)
+	} else if n := h.limiter.NoticeDue(channelSlug); n > 0 {
+		h.postThrottleNotice(ctx, ch, channelSlug, n, alog)
+	}
+	return false
 }
 
 // postThrottleNotice fires the operator-visible "AM throttle engaged"
