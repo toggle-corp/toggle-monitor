@@ -35,6 +35,18 @@ type AMIncident struct {
 	Receiver       string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	// HeldAt is set when the alert fired during a pause that holds
+	// Alertmanager notifications and was stored without a Slack post.
+	HeldAt sql.NullTime
+	// ResolveHeldAt is set when a resolve of an already-posted alert
+	// arrived during such a pause and its Slack edit was held.
+	ResolveHeldAt sql.NullTime
+	// ReleasedAt is set once the end-of-pause flush has processed a
+	// held row.
+	ReleasedAt sql.NullTime
+	// HoldBypassedAt is set when a critical alert's parent posted during
+	// a pause that holds Alertmanager notifications.
+	HoldBypassedAt sql.NullTime
 }
 
 // AMIncidentInsert is the write-side projection. Only the fields the
@@ -87,16 +99,20 @@ const (
 	amListMaxLimit     = 500
 )
 
-// selectAMIncident is the canonical column list for am_alerts. Kept as a
-// constant so every "SELECT * FROM am_alerts" call site stays in lockstep
-// with scanAMIncident's positional reads. Adding a column is a two-spot
-// edit (here + the scan) and the compiler catches the mismatch.
-const selectAMIncident = `
-	SELECT id, fingerprint, alertname, labels, annotations,
-	       started_at, ended_at, channel_slug, slack_channel, slack_ts,
-	       rule_chain, resolved_notify, external_url, receiver,
-	       created_at, updated_at
-	FROM am_alerts`
+// selectAMIncident selects every am_alerts column in scanAMIncident's
+// positional order, so every "SELECT * FROM am_alerts" call site stays in
+// lockstep with the scan. Adding a column is a two-spot edit
+// (amIncidentColumns + the scan).
+const selectAMIncident = `SELECT ` + amIncidentColumns + ` FROM am_alerts`
+
+// amIncidentColumns is the positional column list scanAMIncident reads,
+// shared by selectAMIncident and every RETURNING clause.
+const amIncidentColumns = `
+	id, fingerprint, alertname, labels, annotations,
+	started_at, ended_at, channel_slug, slack_channel, slack_ts,
+	rule_chain, resolved_notify, external_url, receiver,
+	created_at, updated_at, held_at, resolve_held_at, released_at,
+	hold_bypassed_at`
 
 // InsertOpenAMIncident persists a fresh open incident and reports
 // whether the call actually inserted (true) or hit an existing open
@@ -128,10 +144,7 @@ func (r *Repo) InsertOpenAMIncident(ctx context.Context, in AMIncidentInsert) (*
 			 channel_slug, rule_chain, resolved_notify, external_url, receiver)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		ON CONFLICT (fingerprint) WHERE ended_at IS NULL DO NOTHING
-		RETURNING id, fingerprint, alertname, labels, annotations,
-		          started_at, ended_at, channel_slug, slack_channel, slack_ts,
-		          rule_chain, resolved_notify, external_url, receiver,
-		          created_at, updated_at
+		RETURNING `+amIncidentColumns+`
 	`, in.Fingerprint, in.Alertname, labelsJSON, annosJSON, in.StartedAt,
 		in.ChannelSlug, in.RuleChain, notifyJSON, in.ExternalURL, in.Receiver)
 	inc, err := scanAMIncident(row)
@@ -198,10 +211,7 @@ func (r *Repo) MarkAMResolved(ctx context.Context, fingerprint string, endedAt t
 		SET ended_at   = $1,
 		    updated_at = now()
 		WHERE fingerprint = $2 AND ended_at IS NULL
-		RETURNING id, fingerprint, alertname, labels, annotations,
-		          started_at, ended_at, channel_slug, slack_channel, slack_ts,
-		          rule_chain, resolved_notify, external_url, receiver,
-		          created_at, updated_at
+		RETURNING `+amIncidentColumns+`
 	`, endedAt, fingerprint)
 	inc, err := scanAMIncident(row)
 	if err != nil {
@@ -378,17 +388,121 @@ func (r *Repo) GetLatestAMEventPayload(ctx context.Context, incidentID int64) ([
 // SweepAMResolved deletes every resolved incident whose ended_at is
 // older than the cutoff. The am_alert_events foreign key's ON DELETE
 // CASCADE clears the event trail in the same transaction. Active
-// (ended_at IS NULL) rows are never touched. Returns the row count for
-// the operator-visible "swept N alerts" log line.
+// (ended_at IS NULL) rows are never touched, and neither are rows a
+// maintenance flush has yet to process (a held firing or held resolve
+// without released_at). Returns the row count for the operator-visible
+// "swept N alerts" log line.
 func (r *Repo) SweepAMResolved(ctx context.Context, olderThan time.Time) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `
 		DELETE FROM am_alerts
 		WHERE ended_at IS NOT NULL AND ended_at < $1
+		  AND NOT (released_at IS NULL
+		           AND (held_at IS NOT NULL OR resolve_held_at IS NOT NULL))
 	`, olderThan)
 	if err != nil {
 		return 0, fmt.Errorf("sweep am_alerts: %w", err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// MarkAMHeld records that an unposted alert fired during a pause that
+// holds Alertmanager notifications. It reports false, and changes
+// nothing, when the row already has a Slack parent: a repeat-firing of
+// an alert posted before the pause is not held. A row released by an
+// earlier flush is re-armed with a fresh held_at.
+func (r *Repo) MarkAMHeld(ctx context.Context, incidentID int64, at time.Time) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE am_alerts
+		SET held_at     = CASE WHEN released_at IS NULL THEN COALESCE(held_at, $2) ELSE $2 END,
+		    released_at = NULL,
+		    updated_at  = now()
+		WHERE id = $1 AND slack_ts IS NULL
+	`, incidentID, at)
+	if err != nil {
+		return false, fmt.Errorf("mark am_alerts held: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// MarkAMResolvedHeld is MarkAMResolved for a resolve that arrives
+// during a pause that holds Alertmanager notifications, in one
+// statement. It stamps ended_at on the live row for fingerprint, and
+// when the row has a Slack parent also sets resolve_held_at to heldAt
+// and clears released_at, so the parent edit and thread reply wait for
+// the end-of-pause flush. A row without a Slack parent keeps its held
+// markers. Returns (nil, nil) when no open row exists.
+func (r *Repo) MarkAMResolvedHeld(ctx context.Context, fingerprint string, endedAt, heldAt time.Time) (*AMIncident, error) {
+	row := r.pool.QueryRow(ctx, `
+		UPDATE am_alerts
+		SET ended_at        = $1,
+		    resolve_held_at = CASE WHEN slack_ts IS NOT NULL THEN $3 ELSE resolve_held_at END,
+		    released_at     = CASE WHEN slack_ts IS NOT NULL THEN NULL ELSE released_at END,
+		    updated_at      = now()
+		WHERE fingerprint = $2 AND ended_at IS NULL
+		RETURNING `+amIncidentColumns+`
+	`, endedAt, fingerprint, heldAt)
+	inc, err := scanAMIncident(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("mark am_alerts resolved held: %w", err)
+	}
+	return inc, nil
+}
+
+// ListUnreleasedHeldAM returns every row with a held firing or a held
+// resolve that the end-of-pause flush has not processed yet, oldest
+// first.
+func (r *Repo) ListUnreleasedHeldAM(ctx context.Context) ([]AMIncident, error) {
+	rows, err := r.pool.Query(ctx, selectAMIncident+`
+		WHERE released_at IS NULL
+		  AND (held_at IS NOT NULL OR resolve_held_at IS NOT NULL)
+		ORDER BY started_at, id`)
+	if err != nil {
+		return nil, fmt.Errorf("list unreleased held am_alerts: %w", err)
+	}
+	defer rows.Close()
+	var out []AMIncident
+	for rows.Next() {
+		inc, err := scanAMIncident(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *inc)
+	}
+	return out, rows.Err()
+}
+
+// MarkAMReleased records that the end-of-pause flush processed a held
+// row, whether it posted, edited, skipped or throttled it.
+func (r *Repo) MarkAMReleased(ctx context.Context, incidentID int64, at time.Time) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE am_alerts
+		SET released_at = $2,
+		    updated_at  = now()
+		WHERE id = $1
+	`, incidentID, at)
+	if err != nil {
+		return fmt.Errorf("mark am_alerts released: %w", err)
+	}
+	return nil
+}
+
+// MarkAMHoldBypassed records that a critical alert's parent posted
+// during a pause that holds Alertmanager notifications, so later edits
+// of the parent keep the critical note.
+func (r *Repo) MarkAMHoldBypassed(ctx context.Context, incidentID int64, at time.Time) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE am_alerts
+		SET hold_bypassed_at = $2,
+		    updated_at       = now()
+		WHERE id = $1
+	`, incidentID, at)
+	if err != nil {
+		return fmt.Errorf("mark am_alerts hold bypassed: %w", err)
+	}
+	return nil
 }
 
 // scanAMIncident reads a row produced by selectAMIncident (or the
@@ -417,6 +531,10 @@ func scanAMIncident(row rowScanner) (*AMIncident, error) {
 		&inc.Receiver,
 		&inc.CreatedAt,
 		&inc.UpdatedAt,
+		&inc.HeldAt,
+		&inc.ResolveHeldAt,
+		&inc.ReleasedAt,
+		&inc.HoldBypassedAt,
 	); err != nil {
 		return nil, err
 	}

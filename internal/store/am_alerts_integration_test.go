@@ -370,3 +370,242 @@ func TestListAMIncidentsByFingerprint_DESCAndLimit(t *testing.T) {
 		t.Errorf("limited count: got %d, want 2", len(limited))
 	}
 }
+
+func TestAMHeldRows_markListRelease(t *testing.T) {
+	repo := newRepo(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	pauseAt := t0.Add(time.Hour)
+
+	// posted: fired and posted before the pause.
+	posted, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-posted", "ops", t0))
+	if err != nil {
+		t.Fatalf("insert posted: %v", err)
+	}
+	if err := repo.UpdateAMSlackRef(ctx, posted.ID, "C0123456789", "1700000000.000100"); err != nil {
+		t.Fatalf("slack ref: %v", err)
+	}
+	// held: fired during the pause, never posted.
+	held, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-held", "ops", pauseAt.Add(time.Minute)))
+	if err != nil {
+		t.Fatalf("insert held: %v", err)
+	}
+	// untouched: fired during the pause before any hold applied.
+	if _, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-plain", "ops", pauseAt)); err != nil {
+		t.Fatalf("insert plain: %v", err)
+	}
+
+	ok, err := repo.MarkAMHeld(ctx, held.ID, pauseAt.Add(time.Minute))
+	if err != nil || !ok {
+		t.Fatalf("MarkAMHeld(held): ok=%v err=%v", ok, err)
+	}
+	// A repeat-firing of an already-posted alert is not held.
+	ok, err = repo.MarkAMHeld(ctx, posted.ID, pauseAt.Add(2*time.Minute))
+	if err != nil || ok {
+		t.Fatalf("MarkAMHeld(posted): ok=%v err=%v, want false", ok, err)
+	}
+	// A second MarkAMHeld keeps the first held_at.
+	if _, err := repo.MarkAMHeld(ctx, held.ID, pauseAt.Add(10*time.Minute)); err != nil {
+		t.Fatalf("MarkAMHeld again: %v", err)
+	}
+
+	resolved, err := repo.MarkAMResolvedHeld(ctx, "fp-posted", pauseAt.Add(5*time.Minute), pauseAt.Add(5*time.Minute))
+	if err != nil || resolved == nil {
+		t.Fatalf("resolve posted: %v", err)
+	}
+	if !resolved.EndedAt.Valid || !resolved.ResolveHeldAt.Valid {
+		t.Fatalf("resolve posted: want ended_at and resolve_held_at in one write, got %+v", resolved)
+	}
+
+	list, err := repo.ListUnreleasedHeldAM(ctx)
+	if err != nil {
+		t.Fatalf("ListUnreleasedHeldAM: %v", err)
+	}
+	if len(list) != 2 || list[0].ID != posted.ID || list[1].ID != held.ID {
+		t.Fatalf("unreleased: got %+v, want [posted, held] oldest first", list)
+	}
+	if !list[0].ResolveHeldAt.Valid || list[0].HeldAt.Valid {
+		t.Errorf("posted row held markers: %+v", list[0])
+	}
+	if !list[1].HeldAt.Valid || !list[1].HeldAt.Time.Equal(pauseAt.Add(time.Minute)) {
+		t.Errorf("held row HeldAt: got %+v, want first mark kept", list[1].HeldAt)
+	}
+
+	releaseAt := pauseAt.Add(2 * time.Hour)
+	for _, inc := range list {
+		if err := repo.MarkAMReleased(ctx, inc.ID, releaseAt); err != nil {
+			t.Fatalf("MarkAMReleased(%d): %v", inc.ID, err)
+		}
+	}
+	if left, err := repo.ListUnreleasedHeldAM(ctx); err != nil || len(left) != 0 {
+		t.Fatalf("after release: got %+v, %v", left, err)
+	}
+	got, err := repo.GetAMIncident(ctx, held.ID)
+	if err != nil || got == nil {
+		t.Fatalf("get held: %v", err)
+	}
+	if !got.ReleasedAt.Valid || !got.ReleasedAt.Time.Equal(releaseAt) {
+		t.Errorf("ReleasedAt: got %+v", got.ReleasedAt)
+	}
+
+	// Holding a released, still-unposted row again re-arms it.
+	rearm := releaseAt.Add(time.Hour)
+	if ok, err := repo.MarkAMHeld(ctx, held.ID, rearm); err != nil || !ok {
+		t.Fatalf("re-arm: ok=%v err=%v", ok, err)
+	}
+	again, err := repo.ListUnreleasedHeldAM(ctx)
+	if err != nil {
+		t.Fatalf("list after re-arm: %v", err)
+	}
+	if len(again) != 1 || again[0].ID != held.ID || !again[0].HeldAt.Time.Equal(rearm) || again[0].ReleasedAt.Valid {
+		t.Fatalf("after re-arm: got %+v", again)
+	}
+}
+
+func TestMarkAMResolvedHeld_setsResolveHeldOnlyForPostedRows(t *testing.T) {
+	repo := newRepo(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	endAt := t0.Add(30 * time.Minute)
+	heldAt := t0.Add(31 * time.Minute)
+
+	// posted: has a Slack parent and a released_at from an earlier flush.
+	posted, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-posted", "ops", t0))
+	if err != nil {
+		t.Fatalf("insert posted: %v", err)
+	}
+	if err := repo.UpdateAMSlackRef(ctx, posted.ID, "C0123456789", "1700000000.000100"); err != nil {
+		t.Fatalf("slack ref: %v", err)
+	}
+	if err := repo.MarkAMReleased(ctx, posted.ID, t0.Add(time.Minute)); err != nil {
+		t.Fatalf("release posted: %v", err)
+	}
+	// unposted: held firing, no Slack parent.
+	unposted, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-unposted", "ops", t0))
+	if err != nil {
+		t.Fatalf("insert unposted: %v", err)
+	}
+	if ok, err := repo.MarkAMHeld(ctx, unposted.ID, t0.Add(time.Minute)); err != nil || !ok {
+		t.Fatalf("hold unposted: ok=%v err=%v", ok, err)
+	}
+
+	got, err := repo.MarkAMResolvedHeld(ctx, "fp-posted", endAt, heldAt)
+	if err != nil || got == nil {
+		t.Fatalf("resolve posted: got %v, err %v", got, err)
+	}
+	if !got.EndedAt.Valid || !got.EndedAt.Time.Equal(endAt) {
+		t.Errorf("posted EndedAt: got %+v, want %v", got.EndedAt, endAt)
+	}
+	if !got.ResolveHeldAt.Valid || !got.ResolveHeldAt.Time.Equal(heldAt) {
+		t.Errorf("posted ResolveHeldAt: got %+v, want %v", got.ResolveHeldAt, heldAt)
+	}
+	if got.ReleasedAt.Valid {
+		t.Errorf("posted ReleasedAt: got %+v, want cleared", got.ReleasedAt)
+	}
+
+	got, err = repo.MarkAMResolvedHeld(ctx, "fp-unposted", endAt, heldAt)
+	if err != nil || got == nil {
+		t.Fatalf("resolve unposted: got %v, err %v", got, err)
+	}
+	if !got.EndedAt.Valid || got.ResolveHeldAt.Valid {
+		t.Errorf("unposted: want ended without resolve_held_at, got ended=%+v resolveHeld=%+v", got.EndedAt, got.ResolveHeldAt)
+	}
+	if !got.HeldAt.Valid {
+		t.Errorf("unposted: held_at lost: %+v", got.HeldAt)
+	}
+
+	// Already resolved, and never fired: no open row.
+	for _, fp := range []string{"fp-posted", "fp-never-fired"} {
+		if got, err := repo.MarkAMResolvedHeld(ctx, fp, endAt, heldAt); err != nil || got != nil {
+			t.Errorf("%s: got %v, err %v; want (nil, nil)", fp, got, err)
+		}
+	}
+}
+
+func TestSweepAMResolved_keepsUnreleasedHeldRows(t *testing.T) {
+	repo := newRepo(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 6, 4, 10, 0, 0, 0, time.UTC)
+	endAt := t0.Add(5 * time.Minute)
+
+	// heldFiring: fired and resolved inside a hold, flush not run yet.
+	heldFiring, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-held", "ops", t0))
+	if err != nil {
+		t.Fatalf("insert held: %v", err)
+	}
+	if ok, err := repo.MarkAMHeld(ctx, heldFiring.ID, t0.Add(time.Minute)); err != nil || !ok {
+		t.Fatalf("hold: ok=%v err=%v", ok, err)
+	}
+	if _, err := repo.MarkAMResolvedHeld(ctx, "fp-held", endAt, endAt); err != nil {
+		t.Fatalf("resolve held: %v", err)
+	}
+	// heldResolve: posted, resolve held, flush not run yet.
+	heldResolve, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-resolve-held", "ops", t0))
+	if err != nil {
+		t.Fatalf("insert resolve-held: %v", err)
+	}
+	if err := repo.UpdateAMSlackRef(ctx, heldResolve.ID, "C0123456789", "1700000000.000100"); err != nil {
+		t.Fatalf("slack ref: %v", err)
+	}
+	if _, err := repo.MarkAMResolvedHeld(ctx, "fp-resolve-held", endAt, endAt); err != nil {
+		t.Fatalf("resolve held: %v", err)
+	}
+	// released: held, resolved, then processed by a flush.
+	released, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-released", "ops", t0))
+	if err != nil {
+		t.Fatalf("insert released: %v", err)
+	}
+	if ok, err := repo.MarkAMHeld(ctx, released.ID, t0.Add(time.Minute)); err != nil || !ok {
+		t.Fatalf("hold released: ok=%v err=%v", ok, err)
+	}
+	if _, err := repo.MarkAMResolvedHeld(ctx, "fp-released", endAt, endAt); err != nil {
+		t.Fatalf("resolve released: %v", err)
+	}
+	if err := repo.MarkAMReleased(ctx, released.ID, endAt.Add(time.Minute)); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	n, err := repo.SweepAMResolved(ctx, endAt.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("Sweep rows: got %d, want 1 (only the released row)", n)
+	}
+	for _, id := range []int64{heldFiring.ID, heldResolve.ID} {
+		if got, err := repo.GetAMIncident(ctx, id); err != nil || got == nil {
+			t.Errorf("unreleased held row %d must survive the sweep: got %v, err %v", id, got, err)
+		}
+	}
+	if got, err := repo.GetAMIncident(ctx, released.ID); err != nil || got != nil {
+		t.Errorf("released row should be swept: got %v, err %v", got, err)
+	}
+}
+
+func TestMarkAMHoldBypassed_isReadBack(t *testing.T) {
+	repo := newRepo(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+
+	inc, _, err := repo.InsertOpenAMIncident(ctx, baseInsert("fp-crit", "ops", t0))
+	if err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if inc.HoldBypassedAt.Valid {
+		t.Fatalf("fresh row: hold_bypassed_at should be unset, got %+v", inc.HoldBypassedAt)
+	}
+	at := t0.Add(time.Minute)
+	if err := repo.MarkAMHoldBypassed(ctx, inc.ID, at); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	got, err := repo.GetAMIncident(ctx, inc.ID)
+	if err != nil || got == nil {
+		t.Fatalf("get: %v, %v", got, err)
+	}
+	if !got.HoldBypassedAt.Valid || !got.HoldBypassedAt.Time.Equal(at) {
+		t.Errorf("HoldBypassedAt: got %+v, want %v", got.HoldBypassedAt, at)
+	}
+	if got.HeldAt.Valid || got.ReleasedAt.Valid {
+		t.Errorf("hold markers must stay unset, got held=%+v released=%+v", got.HeldAt, got.ReleasedAt)
+	}
+}
