@@ -26,6 +26,7 @@ import (
 	"github.com/toggle-corp/toggle-monitor/internal/heartbeat"
 	"github.com/toggle-corp/toggle-monitor/internal/httpcheck"
 	"github.com/toggle-corp/toggle-monitor/internal/kube"
+	"github.com/toggle-corp/toggle-monitor/internal/maintenance"
 	"github.com/toggle-corp/toggle-monitor/internal/merger"
 	"github.com/toggle-corp/toggle-monitor/internal/migrate"
 	"github.com/toggle-corp/toggle-monitor/internal/observability"
@@ -83,9 +84,11 @@ type ServeOptions struct {
 //  1. Connect to Postgres (exp backoff up to ~60s).
 //  2. Verify the schema version matches the binary.
 //  3. Reconcile every monitor from the YAML into the DB.
-//  4. Start the HTTP server (listener bound, MarkReady).
-//  5. Start the scheduler.
-//  6. Block until ctx is cancelled, then shut down in reverse order.
+//  4. Load the maintenance pause, closing a window that expired while
+//     the process was down (announced once the event worker runs).
+//  5. Start the HTTP server (listener bound, MarkReady).
+//  6. Start the scheduler.
+//  7. Block until ctx is cancelled, then shut down in reverse order.
 func RunServe(ctx context.Context, opts ServeOptions) error {
 	log := opts.Logger
 	if log == nil {
@@ -129,6 +132,11 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 	}
 
 	repo := store.New(pool)
+
+	// Global maintenance pause (ADR-0020). Every pipeline stage below
+	// reads it through a narrow gate; its subscribers are registered and
+	// its state loaded once those stages exist.
+	maint := maintenance.New(repo, maintenance.WithLogger(log))
 
 	// Resolve outbound proxies once at startup. Failures here are
 	// operator-actionable (unset env var, bad address) and warrant a
@@ -287,6 +295,12 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 
 	srv := web.New(repo, log)
 	srv.SetMetricsHandler(metrics.Handler())
+	srv.SetMaintenance(maint)
+	adminCreds := opts.Config.Admin.Credentials()
+	srv.SetAdminCredentials(adminCreds)
+	if !adminCreds.Enabled() {
+		log.Info("admin disabled: /admin returns 404 (set admin.usernameEnv and admin.passwordEnv to enable it)")
+	}
 	srv.SetMappingReader(&mappingAdapter{v: umValidator})
 	srv.SetPageSizes(web.PageSizes{
 		HomepageAlerts:   opts.Config.UI.PageSize.HomepageAlerts,
@@ -336,6 +350,7 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 		channelLookup,
 		metrics,
 		opts.Config.PublicBaseURL,
+		maint,
 		log,
 	)
 	if err != nil {
@@ -399,6 +414,7 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 		BurstThreshold: opts.Config.Slack.Coalesce.EffectiveBurstThreshold(),
 		BurstWindow:    opts.Config.Slack.Coalesce.EffectiveBurstWindow(),
 		GroupMention:   opts.Config.Slack.Coalesce.EffectiveGroupMention(),
+		Maintenance:    maint,
 		Logger:         log,
 	})
 	// Fail fast: the daemon must never run with a nil individual sink —
@@ -433,6 +449,7 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 		repo, groupMgr, planSource, pushPropagation, buildSink(notifier),
 		opts.Config.Slack.Coalesce.EffectiveOnDemandProbeTimeout(),
 		time.Now,
+		maint,
 		log,
 	))
 
@@ -450,8 +467,8 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 		selfHealthDet = selfhealth.New(selfhealth.Config{
 			Window:      sh.EffectiveWindow(),
 			MinMonitors: sh.EffectiveMinMonitors(),
-		})
-		commit := makeSelfHealthCommit(repo, groupMgr, planSource, pushPropagation, notifier, time.Now, log)
+		}, selfhealth.WithMaintenance(maint))
+		commit := makeSelfHealthCommit(repo, groupMgr, planSource, pushPropagation, notifier, time.Now, maint, log)
 		selfHealthN = newSelfHealthNotifier(
 			selfHealthDet,
 			&digestPoster{client: slackClient, channels: channelLookup},
@@ -470,6 +487,7 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 		scheduler.WithGroupSink(groupSinkAdapter{m: groupMgr, detailURL: notifier.DetailURL}),
 		scheduler.WithPushPropagation(pushPropagation),
 		scheduler.WithMetrics(metrics),
+		scheduler.WithMaintenance(maint),
 	}
 	if selfHealthDet != nil {
 		schedOpts = append(schedOpts, scheduler.WithSelfHealth(selfHealthDet))
@@ -538,6 +556,43 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 	planSource.idToSlug = idToSlug
 	srv.SetConfigLookup(planSource)
 
+	// Maintenance subscribers, in order. They run on the manager's event
+	// worker, after each change is written and the gates have flipped.
+	// The Started handler clears the dispatcher's never-announced pool
+	// before anything else reacts. The Alertmanager flush runs before
+	// the announcer so its counts reach the end-of-pause message, which
+	// goes out last.
+	maint.Subscribe(newPauseStartSubscriber(groupMgr, maint, time.Now))
+	if amHandler != nil {
+		maint.Subscribe(amHandler.MaintenanceSubscriber())
+	}
+	maint.Subscribe(newMaintenanceGaugeSubscriber(metrics))
+	maint.Subscribe(newMaintenanceAnnouncer(
+		&digestPoster{client: slackClient, channels: channelLookup},
+		opts.Config.AdminAnnounceChannels(),
+		announceTimeout,
+	))
+	// Load before the scheduler or the HTTP server starts, so the first
+	// tick and the first page see the persisted pause. A window that
+	// expired while the process was down closes here, at its Until; its
+	// announcement is queued and goes out once maint.Run starts below.
+	// The scheduler reads the newest window's start through the gate,
+	// so a monitor whose pooled Open the previous process dropped is
+	// re-announced on its first check. The dispatcher gets the window
+	// the previous process exited inside, so the digests it reattached
+	// shift their reminder clocks by the paused span.
+	if err := maint.Load(ctx); err != nil {
+		return fmt.Errorf("load maintenance state: %w", err)
+	}
+	if w, ok := maint.Active(); ok {
+		metrics.SetMaintenance(true, w.Until)
+	} else {
+		metrics.SetMaintenance(false, time.Time{})
+	}
+	if w, ok := maint.Restored(); ok {
+		groupMgr.RestorePause(w.StartedAt, w.EndedAt)
+	}
+
 	var wg sync.WaitGroup
 	// HTTP server.
 	wg.Add(1)
@@ -572,6 +627,38 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 		defer wg.Done()
 		issues.run(ctx)
 	}()
+
+	// Maintenance expiry loop and event worker: ends the active window
+	// once its Until passes, and delivers every change to the
+	// subscribers. The worker outlives ctx until maint.Shutdown below.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		maint.Run(ctx)
+	}()
+
+	if amHandler != nil {
+		// Post anything a previous process held and did not release,
+		// such as a crash mid-flush. It waits for the events Load
+		// queued, so an expired window's own flush, and the counts its
+		// announcement carries, come first. Flush does nothing while
+		// the hold applies.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := maint.WaitIdle(ctx); err != nil {
+				return
+			}
+			if summary, err := amHandler.Flush(ctx); err != nil {
+				log.Warn("alertmanager: startup flush of held alerts", "summary", summary, "error", err)
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			amHandler.RunFlushRetry(ctx)
+		}()
+	}
 
 	// Central coalescing evaluator: advances every live group on
 	// wall-clock time (independent of per-monitor ticks) and dispatches
@@ -671,6 +758,7 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 			Interval:            hbCfg.Interval.AsDuration(),
 			FailOnStalledWorker: hbCfg.FailOnStalledWorker,
 			Source:              hbSource,
+			Maintenance:         maint,
 			Logger:              log,
 		})
 		wg.Add(1)
@@ -700,6 +788,9 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 		log.Warn("http shutdown", "error", err)
 	}
 	wg.Wait()
+	// Deliver the maintenance events still queued, such as an expiry
+	// announcement, while the pool and Slack are still usable.
+	maint.Shutdown(shutdownCtx)
 	pool.Close()
 	if hb != nil {
 		hb.SendShutdown(shutdownCtx)

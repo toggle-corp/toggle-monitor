@@ -155,6 +155,7 @@ func makeOnDemandParentProbe(
 	sink scheduler.EventSink,
 	timeout time.Duration,
 	now func() time.Time,
+	gate scheduler.MaintenanceGate,
 	log *slog.Logger,
 ) coalesce.OnDemandParentProbe {
 	return func(ctx context.Context, parentSlug string) {
@@ -176,6 +177,12 @@ func makeOnDemandParentProbe(
 			log.Warn("on-demand probe: get monitor", "parent", parentSlug, "error", err)
 			return
 		}
+		// No probe and no push-propagation while a maintenance pause is
+		// in effect. Read here, after the query, as close to the probe
+		// as the paused-parent branch allows.
+		if gate != nil && gate.Paused(now()) {
+			return
+		}
 		if before.Status == alert.StatusTemporaryPaused && !before.Archived {
 			if push != nil {
 				push(ctx, parentSlug, now())
@@ -183,6 +190,7 @@ func makeOnDemandParentProbe(
 			return
 		}
 
+		probeAt := now()
 		probeCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		res := pl.Prober.Probe(probeCtx)
@@ -191,7 +199,7 @@ func makeOnDemandParentProbe(
 		}
 
 		at := now()
-		row, event, held, err := commitExtraFailure(ctx, repo, pl, before, alert.Check{
+		row, event, held, err := commitExtraFailure(ctx, repo, gate, probeAt, pl, before, alert.Check{
 			Outcome:          alert.OutcomeFail,
 			At:               at,
 			StatusCode:       res.Code,
@@ -235,6 +243,12 @@ func makeOnDemandParentProbe(
 			return
 		}
 
+		// A pause found under the lock wrote nothing, and nothing else
+		// is written while it lasts.
+		if gate != nil && gate.Paused(now()) {
+			return
+		}
+
 		// Parent already holding its children (known down, or paused or
 		// held behind its own parent since it was read; no fresh
 		// EventOpen). Push-propagation may not have fired from it yet —
@@ -265,6 +279,7 @@ func makeSelfHealthCommit(
 	push scheduler.PushPropagation,
 	notifier *slack.Notifier,
 	now func() time.Time,
+	gate scheduler.MaintenanceGate,
 	log *slog.Logger,
 ) commitFunc {
 	return func(ctx context.Context, slug string) {
@@ -287,13 +302,20 @@ func makeSelfHealthCommit(
 			return
 		}
 
+		// No re-probe while a maintenance pause is in effect; the held
+		// failure is discarded, as Decide discards every provisional
+		// during a pause.
+		if gate != nil && gate.Paused(now()) {
+			return
+		}
+		probeAt := now()
 		res := pl.Prober.Probe(ctx)
 		if ctx.Err() != nil || res.Error == "" {
 			return // recovered or cancelled — commit nothing
 		}
 
 		at := now()
-		row, event, _, err := commitExtraFailure(ctx, repo, pl, before, alert.Check{
+		row, event, _, err := commitExtraFailure(ctx, repo, gate, probeAt, pl, before, alert.Check{
 			Outcome:          alert.OutcomeFail,
 			At:               at,
 			StatusCode:       res.Code,
@@ -351,16 +373,31 @@ func makeSelfHealthCommit(
 // under the same lock, as the scheduler tick reads them: while one holds
 // the monitor, its failure is that parent's outage, so nothing is
 // written and held is true, even though push-propagation has not paused
-// the monitor yet. event is the committed EventOpen, nil when nothing
-// was written; row is the snapshot read before the write.
+// the monitor yet. A maintenance pause (ADR-0020) in effect under the
+// lock writes nothing either, and neither does one that started at or
+// after probeAt and has ended since: the caller checked the pause
+// before its probe, and one that started since discards the result, as
+// it does a scheduler tick's. A nil gate is never paused. event is the committed
+// EventOpen, nil when nothing was written; row is the snapshot read
+// before the write.
 func commitExtraFailure(
 	ctx context.Context,
 	repo *store.Repo,
+	gate scheduler.MaintenanceGate,
+	probeAt time.Time,
 	pl scheduler.Plan,
 	before store.MonitorRow,
 	check alert.Check,
 ) (row store.MonitorRow, event *alert.Event, held bool, err error) {
 	row, _, err = repo.CommitCheck(ctx, pl.Slug, pl.DependsOn, func(row store.MonitorRow, parents map[string]alert.Status) (store.CheckCommit, bool) {
+		if gate != nil {
+			if gate.Paused(time.Now()) {
+				return store.CheckCommit{}, false
+			}
+			if start := gate.LastPauseStart(); !start.IsZero() && !start.Before(probeAt) {
+				return store.CheckCommit{}, false
+			}
+		}
 		if row.Archived || row.Status != alert.StatusUp || !sameTime(row.LastCheckedAt, before.LastCheckedAt) {
 			return store.CheckCommit{}, false
 		}

@@ -197,3 +197,37 @@ func TestSelfHealthNotifier_commitCallbackFiresForIsolatedFailure(t *testing.T) 
 		t.Error("one DNS failure must not enter degraded mode")
 	}
 }
+
+// TestSelfHealthNotifier_maintenancePause_postsNothing: during a
+// maintenance pause the notifier neither retries an open notice that has
+// not landed nor commits anything; once the pause ends the retry
+// resumes.
+func TestSelfHealthNotifier_maintenancePause_postsNothing(t *testing.T) {
+	gate := &fakeMaintGate{}
+	d := selfhealth.New(selfhealth.Config{Window: 90 * time.Second, MinMonitors: 3}, selfhealth.WithMaintenance(gate))
+	poster := &fakeShPoster{failPost: true}
+	commits := 0
+	n := newSelfHealthNotifier(d, poster, "ops-health", "", &fakeShMetrics{}, func(context.Context, string) { commits++ }, discardLogger())
+
+	t0 := time.Unix(1000, 0)
+	d.Report("a", probe.FailKindDNS, false, t0)
+	d.Report("b", probe.FailKindDNS, false, t0)
+	d.Report("c", probe.FailKindDNS, false, t0)
+	n.tick(context.Background(), t0)
+	if poster.postCount() != 0 {
+		t.Fatalf("post should have failed, got %d posts", poster.postCount())
+	}
+
+	poster.failPost = false
+	gate.paused = true
+	n.tick(context.Background(), t0.Add(5*time.Second))
+	if poster.postCount() != 0 || commits != 0 {
+		t.Fatalf("paused tick: got %d posts and %d commits, want none", poster.postCount(), commits)
+	}
+
+	gate.paused = false
+	n.tick(context.Background(), t0.Add(10*time.Second))
+	if poster.postCount() != 1 {
+		t.Errorf("after the pause: got %d posts, want the open notice retried once", poster.postCount())
+	}
+}

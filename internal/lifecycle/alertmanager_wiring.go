@@ -31,8 +31,9 @@ func (r *slackMentionResolver) Resolve(notify []string) []string {
 
 // buildAMHandler constructs the Alertmanager webhook handler from the
 // already-resolved lifecycle deps (repo, slack client, channel lookup,
-// metrics). Returns (nil, nil) when cfg.Alertmanager is absent so the
-// caller's "AM disabled" branch stays branchless on the happy path.
+// metrics) and the maintenance hold gate (ADR-0020). Returns (nil, nil)
+// when cfg.Alertmanager is absent so the caller's "AM disabled" branch
+// stays branchless on the happy path.
 //
 // Errors here are fatal — the bearer-token env-var resolution is
 // expected to fail loudly at boot so the operator notices instead of
@@ -46,6 +47,7 @@ func buildAMHandler(
 	channelLookup func(string) (slack.ChannelInfo, bool),
 	metrics *observability.Metrics,
 	publicBase string,
+	hold alertmanager.HoldGate,
 	log *slog.Logger,
 ) (*alertmanager.Handler, error) {
 	if cfg == nil {
@@ -61,6 +63,7 @@ func buildAMHandler(
 		Observer:    metrics,
 		PublicBase:  publicBase,
 		UserMapping: userMapping,
+		Hold:        hold,
 	})
 }
 

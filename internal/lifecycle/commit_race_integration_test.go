@@ -186,7 +186,7 @@ func onDemandProbe(repo *store.Repo, prober probe.Prober, sink *recordingSink, p
 func onDemandProbeOf(repo *store.Repo, plan scheduler.Plan, sink *recordingSink, pushed *[]string) coalesce.OnDemandParentProbe {
 	mgr := coalesce.New(coalesce.Options{Store: repo, Sink: coalesce.Sink(sink.sink)})
 	push := func(_ context.Context, parent string, _ time.Time) { *pushed = append(*pushed, parent) }
-	return makeOnDemandParentProbe(repo, mgr, staticPlans{plan}, push, sink.sink, 5*time.Second, time.Now, slog.Default())
+	return makeOnDemandParentProbe(repo, mgr, staticPlans{plan}, push, sink.sink, 5*time.Second, time.Now, nil, slog.Default())
 }
 
 func selfHealthCommit(repo *store.Repo, prober probe.Prober, sink *recordingSink) commitFunc {
@@ -198,7 +198,7 @@ func selfHealthCommit(repo *store.Repo, prober probe.Prober, sink *recordingSink
 func selfHealthCommitOf(repo *store.Repo, plan scheduler.Plan, sink *recordingSink) commitFunc {
 	mgr := coalesce.New(coalesce.Options{Store: repo, Sink: coalesce.Sink(sink.sink)})
 	plan.Critical = false
-	return makeSelfHealthCommit(repo, mgr, staticPlans{plan}, nil, nil, time.Now, slog.Default())
+	return makeSelfHealthCommit(repo, mgr, staticPlans{plan}, nil, nil, time.Now, nil, slog.Default())
 }
 
 // TestCommitRace_onDemandOpenInsideTickCommit_tickResolves: the
@@ -550,7 +550,7 @@ func TestCommitRace_onDemandOpenResolvedDuringPush_postsNothing(t *testing.T) {
 		}
 	}
 	probeParent := makeOnDemandParentProbe(repo, mgr, staticPlans{nonCritical(raceProber{res: probeFail})},
-		push, sink.sink, 5*time.Second, time.Now, slog.Default())
+		push, sink.sink, 5*time.Second, time.Now, nil, slog.Default())
 	probeParent(ctx, "api")
 	assertMonitor(t, repo, alert.StatusUp, alert.EventOpen, alert.EventResolve)
 

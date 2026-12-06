@@ -92,6 +92,11 @@ func (n *selfHealthNotifier) run(ctx context.Context, window time.Duration) {
 // cadence.
 func (n *selfHealthNotifier) tick(ctx context.Context, now time.Time) {
 	dec := n.det.Decide(now)
+	// A maintenance pause (ADR-0020) keeps the notifier quiet: no
+	// notice, no retry of an unlanded open notice, no commit.
+	if dec.Paused {
+		return
+	}
 
 	switch {
 	case dec.Entered:

@@ -76,7 +76,7 @@ func TestOnDemandParentProbe_criticalParentDown_notifiesThroughSink(t *testing.T
 		Slug: "root", FriendlyName: "root", ChannelSlug: "ops", Critical: true,
 		Prober: failingProber{}, Interval: time.Minute,
 	}}
-	probeParent := makeOnDemandParentProbe(repo, mgr, plans, push, sink, time.Second, time.Now, slog.Default())
+	probeParent := makeOnDemandParentProbe(repo, mgr, plans, push, sink, time.Second, time.Now, nil, slog.Default())
 
 	probeParent(ctx, "root")
 
@@ -210,7 +210,7 @@ func TestOnDemandParentProbe_pausedParent_drainsChildren(t *testing.T) {
 		Slug: "mid", FriendlyName: "mid", ChannelSlug: "mid-alerts", Critical: true,
 		DependsOn: []string{"root"}, Prober: countingProber{calls: &probes}, Interval: time.Minute,
 	}}
-	probeParent := makeOnDemandParentProbe(repo, mgr, plans, push, sink, time.Second, time.Now, slog.Default())
+	probeParent := makeOnDemandParentProbe(repo, mgr, plans, push, sink, time.Second, time.Now, nil, slog.Default())
 
 	probeParent(ctx, "mid")
 
@@ -232,5 +232,142 @@ func TestOnDemandParentProbe_pausedParent_drainsChildren(t *testing.T) {
 	}
 	if listing, _ := repo.ListAlertsForMonitor(ctx, "mid", 10, 0); len(listing.Items) != 0 {
 		t.Errorf("mid alert events: got %d, want 0", len(listing.Items))
+	}
+}
+
+// gateFlipProber starts a maintenance pause while its probe is in
+// flight, then reports a failure.
+type gateFlipProber struct{ gate *fakeMaintGate }
+
+func (p gateFlipProber) Probe(context.Context) probe.Result {
+	p.gate.paused = true
+	return probe.Result{Code: 503, Error: "503 Service Unavailable", FailKind: probe.FailKindHTTP}
+}
+
+// TestOnDemandParentProbe_pauseDuringProbe_writesNothing: the dispatcher
+// checks the maintenance pause before it runs the on-demand probe. A
+// pause that starts while the probe is in flight is found under the row
+// lock, so the failure is discarded: no row write, no alert event, no
+// sink call, no push-propagation.
+func TestOnDemandParentProbe_pauseDuringProbe_writesNothing(t *testing.T) {
+	ctx := context.Background()
+	repo := newWiringRepo(t, "root")
+	before, err := repo.GetMonitor(ctx, "root")
+	if err != nil {
+		t.Fatalf("get monitor: %v", err)
+	}
+
+	gate := &fakeMaintGate{}
+	var sinkCalls atomic.Int32
+	sink := func(context.Context, store.MonitorRow, string, []string, *alert.Event) error {
+		sinkCalls.Add(1)
+		return nil
+	}
+	var pushed atomic.Int32
+	push := func(context.Context, string, time.Time) { pushed.Add(1) }
+	mgr := coalesce.New(coalesce.Options{Store: repo, Sink: coalesce.Sink(sink)})
+	plans := staticPlans{{
+		Slug: "root", FriendlyName: "root", ChannelSlug: "ops", Critical: true,
+		Prober: gateFlipProber{gate: gate}, Interval: time.Minute,
+	}}
+	probeParent := makeOnDemandParentProbe(repo, mgr, plans, push, sink, time.Second, time.Now, gate, slog.Default())
+
+	probeParent(ctx, "root")
+
+	if !gate.paused {
+		t.Fatal("probe never ran")
+	}
+	if n := sinkCalls.Load(); n != 0 {
+		t.Errorf("sink calls: got %d, want 0", n)
+	}
+	if n := pushed.Load(); n != 0 {
+		t.Errorf("push-propagation: got %d, want 0", n)
+	}
+	row, err := repo.GetMonitor(ctx, "root")
+	if err != nil {
+		t.Fatalf("get monitor: %v", err)
+	}
+	if row.Status != before.Status || !sameTime(row.LastCheckedAt, before.LastCheckedAt) {
+		t.Errorf("row written during the pause: status %q→%q, last checked %v→%v",
+			before.Status, row.Status, before.LastCheckedAt, row.LastCheckedAt)
+	}
+}
+
+// pauseProber fails, after running hook, and counts its calls.
+type pauseProber struct {
+	calls *atomic.Int32
+	hook  func()
+}
+
+func (p pauseProber) Probe(context.Context) probe.Result {
+	p.calls.Add(1)
+	if p.hook != nil {
+		p.hook()
+	}
+	return probe.Result{Code: 503, Error: "503 Service Unavailable", FailKind: probe.FailKindHTTP}
+}
+
+// TestExtraProbes_maintenanceGate: the on-demand parent probe and the
+// self-health re-probe check the pause right before probing, and their
+// commit discards a failure when a pause started after the probe did,
+// including one already resumed by the time the result is committed.
+func TestExtraProbes_maintenanceGate(t *testing.T) {
+	cases := []struct {
+		name       string
+		pausedFrom bool                   // gate paused before the call
+		hook       func(g *fakeMaintGate) // runs inside the probe
+		wantProbes int32
+	}{
+		{name: "paused before the probe", pausedFrom: true, wantProbes: 0},
+		{name: "pause crossed the probe", hook: func(g *fakeMaintGate) { g.start = time.Now() }, wantProbes: 1},
+	}
+	kinds := []string{"on-demand", "self-health"}
+	for _, kind := range kinds {
+		for _, tc := range cases {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				repo := newWiringRepo(t, "root")
+				before, err := repo.GetMonitor(ctx, "root")
+				if err != nil {
+					t.Fatal(err)
+				}
+				gate := &fakeMaintGate{paused: tc.pausedFrom}
+				var calls, sinkCalls, pushed atomic.Int32
+				prober := pauseProber{calls: &calls}
+				if tc.hook != nil {
+					prober.hook = func() { tc.hook(gate) }
+				}
+				sink := func(context.Context, store.MonitorRow, string, []string, *alert.Event) error {
+					sinkCalls.Add(1)
+					return nil
+				}
+				push := func(context.Context, string, time.Time) { pushed.Add(1) }
+				mgr := coalesce.New(coalesce.Options{Store: repo, Sink: coalesce.Sink(sink)})
+				plans := staticPlans{{
+					Slug: "root", FriendlyName: "root", ChannelSlug: "ops",
+					Prober: prober, Interval: time.Minute,
+				}}
+				switch kind {
+				case "on-demand":
+					makeOnDemandParentProbe(repo, mgr, plans, push, sink, time.Second, time.Now, gate, slog.Default())(ctx, "root")
+				default:
+					makeSelfHealthCommit(repo, mgr, plans, push, nil, time.Now, gate, slog.Default())(ctx, "root")
+				}
+
+				if n := calls.Load(); n != tc.wantProbes {
+					t.Errorf("probes: got %d, want %d", n, tc.wantProbes)
+				}
+				if sinkCalls.Load() != 0 || pushed.Load() != 0 {
+					t.Errorf("sink=%d push=%d, want none", sinkCalls.Load(), pushed.Load())
+				}
+				row, err := repo.GetMonitor(ctx, "root")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if row.Status != before.Status || !sameTime(row.LastCheckedAt, before.LastCheckedAt) {
+					t.Errorf("row written: status %q→%q", before.Status, row.Status)
+				}
+			})
+		}
 	}
 }

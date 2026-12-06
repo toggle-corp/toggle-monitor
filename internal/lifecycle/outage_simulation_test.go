@@ -52,6 +52,9 @@ type outageSim struct {
 	rootPort     string
 	internalPort string
 	slackPort    string
+
+	// addr is the listen address of the RunServe started by run.
+	addr string
 }
 
 // gated wraps a handler so that, while the partition is on, the
@@ -220,7 +223,8 @@ func (s *outageSim) run(t *testing.T, cfg config.Config) func() {
 		})
 	}()
 	select {
-	case <-addrCh:
+	case a := <-addrCh:
+		s.addr = a.String()
 	case <-time.After(30 * time.Second):
 		cancel()
 		t.Fatal("RunServe never bound")
