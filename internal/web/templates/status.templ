@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/toggle-corp/toggle-monitor/internal/store"
 )
@@ -231,8 +232,10 @@ func pageTitle(cfg *StatusConfig) string {
 // Rendered inside the standard operator layout (nav + theme toggle).
 // cfg == nil means no statusPages were configured — the page renders
 // an empty placeholder rather than 404ing so a bookmark still
-// resolves to something explanatory.
-templ StatusPage(cfg *StatusConfig, sections []StatusSection, stats StatusPageStats) {
+// resolves to something explanatory. A non-zero maintenanceUntil is
+// the end of the active maintenance pause, which outranks the
+// monitors' rollup (ADR-0020).
+templ StatusPage(cfg *StatusConfig, sections []StatusSection, stats StatusPageStats, maintenanceUntil time.Time) {
 	@Layout(pageTitle(cfg)) {
 		if cfg == nil {
 			@EmptyState("No status pages configured") {
@@ -256,7 +259,7 @@ templ StatusPage(cfg *StatusConfig, sections []StatusSection, stats StatusPageSt
 					}
 				</div>
 				<span class="ml-auto shrink-0">
-					@Badge(statusTone(kind), statusBadgeLabel(kind))
+					@statusRollupBadge(kind, maintenanceUntil)
 				</span>
 			</header>
 			<div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -330,6 +333,26 @@ templ statusMonitorRow(m store.MonitorRow) {
 	}
 }
 
+// statusRollupBadge is a status page's headline state. An active
+// maintenance pause outranks Operational, Degraded and Down: probes are
+// not running, so the monitors' last states are stale. It never shows
+// the pause reason, which may be internal. A page that selects no
+// monitors keeps "No monitors".
+templ statusRollupBadge(kind string, maintenanceUntil time.Time) {
+	if !maintenanceUntil.IsZero() && kind != "none" {
+		<span data-status-maintenance class="inline-flex flex-wrap items-center gap-x-1.5 justify-end">
+			@Badge(TonePaused, "Maintenance until")
+			<span class="font-mono text-xs text-ink tabular-nums" title={ maintenanceUntil.UTC().Format(time.RFC3339) }>{ maintenanceUntil.UTC().Format(maintenanceTimeLayout) }</span>
+		</span>
+	} else {
+		@Badge(statusTone(kind), statusBadgeLabel(kind))
+	}
+}
+
+// maintenanceTimeLayout is the short end-of-pause stamp on the status
+// pages, where the full RFC3339 form sits in title=.
+const maintenanceTimeLayout = "2006-01-02 15:04 UTC"
+
 // monitorCountLabel is the dim meta beside a section heading.
 func monitorCountLabel(n int) string {
 	if n == 1 {
@@ -393,7 +416,7 @@ func sectionIndexString(idx int) string {
 // description) plus a status badge and an at-a-glance count row.
 // Sorting + stats computation are done by the caller (web layer) so
 // this template can stay pure.
-templ StatusIndexPage(entries []StatusPageStats) {
+templ StatusIndexPage(entries []StatusPageStats, maintenanceUntil time.Time) {
 	@Layout("Status pages") {
 		<div class="flex items-baseline gap-2.5">
 			@PageTitle(false) {
@@ -408,7 +431,7 @@ templ StatusIndexPage(entries []StatusPageStats) {
 		} else {
 			<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
 				for _, e := range entries {
-					@statusPageTile(e)
+					@statusPageTile(e, maintenanceUntil)
 				}
 			</div>
 		}

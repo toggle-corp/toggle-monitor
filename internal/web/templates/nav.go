@@ -3,18 +3,32 @@ package templates
 import (
 	"context"
 	"strings"
+	"time"
 )
 
 // NavMeta is the per-request nav-bar state: the total count of open
-// issues, and which top-level section the request lands in. The web
-// Server stuffs it into ctx for operator routes; Layout reads it back
-// out when rendering the nav.
+// issues, which top-level section the request lands in, whether the
+// admin link shows, and the active maintenance pause. The web Server
+// stuffs it into ctx for operator routes; Layout reads it back out when
+// rendering the nav and the maintenance banner.
 type NavMeta struct {
 	IssueCount int
 	// Active is the href of the current section ("/monitors"), matched
 	// against the nav links to mark one current. Empty for requests
 	// outside the operator nav.
 	Active string
+	// AdminEnabled shows the Admin nav link.
+	AdminEnabled bool
+	// Maintenance is the active pause, nil when monitoring runs.
+	Maintenance *MaintenanceNotice
+}
+
+// MaintenanceNotice is what the maintenance banner shows while a pause
+// is active (ADR-0020).
+type MaintenanceNotice struct {
+	Until  time.Time
+	Reason string
+	HoldAM bool
 }
 
 // NavSection maps a request path onto the nav link that owns it, so
@@ -34,6 +48,8 @@ func NavSection(path string) string {
 		return "/alerts"
 	case strings.HasPrefix(path, "/issues"):
 		return "/issues"
+	case path == "/admin", strings.HasPrefix(path, "/admin/"):
+		return "/admin"
 	default:
 		return ""
 	}

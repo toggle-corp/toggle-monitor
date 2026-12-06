@@ -73,6 +73,10 @@ var navLinks = []Crumb{
 	{Label: "Issues", Href: "/issues"},
 }
 
+// adminNavLink trails the operator sections and shows only when /admin
+// is enabled.
+var adminNavLink = Crumb{Label: "Admin", Href: "/admin"}
+
 templ Layout(title string) {
 	<!DOCTYPE html>
 	<html lang="en">
@@ -101,10 +105,16 @@ templ Layout(title string) {
 					for _, l := range navLinks {
 						@navLink(l, nav)
 					}
+					if nav.AdminEnabled {
+						@navLink(adminNavLink, nav)
+					}
 				</div>
 				@themeSwitcher()
 			</nav>
 			<main class="max-w-screen-2xl mx-auto px-6 py-6 flex flex-col gap-[22px]">
+				if nav.Maintenance != nil && nav.Active != "/status" {
+					@MaintenanceBanner(*nav.Maintenance, nav.AdminEnabled && nav.Active != "/admin")
+				}
 				{ children... }
 			</main>
 			@themeToggle()
@@ -159,6 +169,29 @@ templ themeSwitcherCell(pref, glyph, label string) {
 		aria-pressed="false"
 		class="inline-flex items-center px-2.5 py-1 min-h-[28px] text-muted transition-colors hover:bg-surface-hover hover:text-ink border-l border-border first:border-l-0 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
 	>{ glyph }</button>
+}
+
+// MaintenanceBanner tells the operator that monitoring is paused, until
+// when, why, and whether Alertmanager notifications are held. Layout
+// renders it on every operator page except the status pages, which
+// show the pause as their rollup state instead.
+templ MaintenanceBanner(m MaintenanceNotice, adminEnabled bool) {
+	<div data-maintenance-banner>
+		@Banner(TonePaused) {
+			<span class="text-ink font-semibold">Monitoring paused</span> until <span class="font-mono tabular-nums text-ink">{ m.Until.UTC().Format(time.RFC3339) }</span> <span class="text-dim">({ humanDuration(m.Until) })</span>: <span data-maintenance-reason class="text-ink break-words">{ m.Reason }</span>
+			if m.HoldAM {
+				<span class="ml-1">
+					@Chip(ToneWarn) {
+						Alertmanager held
+					}
+				</span>
+			}
+			if adminEnabled {
+				<span class="ml-1">·</span>
+				<a class="text-accent underline underline-offset-2 hover:text-accent-strong rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" href="/admin">manage</a>
+			}
+		}
+	</div>
 }
 
 templ DBUnavailable() {

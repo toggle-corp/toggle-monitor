@@ -68,6 +68,16 @@ type Server struct {
 	discoveryStatus  templates.DiscoveryStatus
 	customRoutes     []customRoute
 	ready            atomic.Bool
+
+	// maint is the global maintenance pause; nil hides every trace of
+	// it and disables /admin.
+	maint MaintenanceManager
+	// admin holds the /admin Basic Auth digests; zero disables /admin.
+	admin adminAuth
+	// csrfKey signs /admin form tokens; random per process.
+	csrfKey     []byte
+	crossOrigin *http.CrossOriginProtection
+	now         func() time.Time
 }
 
 // customRoute is an externally-registered handler installed on the mux
@@ -241,7 +251,14 @@ func New(repo *store.Repo, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Server{repo: repo, log: log, pageSizes: DefaultPageSizes}
+	return &Server{
+		repo:        repo,
+		log:         log,
+		pageSizes:   DefaultPageSizes,
+		csrfKey:     newCSRFKey(),
+		crossOrigin: http.NewCrossOriginProtection(),
+		now:         time.Now,
+	}
 }
 
 // SetMetricsHandler wires the Prometheus exposition handler. When set,
@@ -295,6 +312,15 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /alerts", s.navWrap(s.handleAMAlertsListing))
 	mux.HandleFunc("GET /alert/{id}", s.navWrap(s.handleAMAlertDetail))
 
+	// /admin (ADR-0020). Every /admin path goes through adminGate, so
+	// with admin disabled each one is a 404, whatever the method.
+	mux.Handle("GET /admin", s.adminGate(s.navWrap(s.handleAdmin)))
+	mux.Handle("POST /admin/pause", s.adminWrite(s.handleAdminPause))
+	mux.Handle("POST /admin/extend", s.adminWrite(s.handleAdminExtend))
+	mux.Handle("POST /admin/resume", s.adminWrite(s.handleAdminResume))
+	mux.Handle("/admin", s.adminGate(http.NotFoundHandler()))
+	mux.Handle("/admin/", s.adminGate(http.NotFoundHandler()))
+
 	// Externally-registered routes (e.g. the Alertmanager webhook
 	// handler wired in by lifecycle). Registered last so any future
 	// built-in route always wins on a pattern collision — the operator
@@ -332,8 +358,9 @@ func (s *Server) handleHomepage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	last := s.lastMaintenance(ctx, s.now())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.Homepage(stats, alerts, page, perPage, mapping).Render(ctx, w)
+	_ = templates.Homepage(stats, alerts, page, perPage, mapping, last).Render(ctx, w)
 }
 
 func (s *Server) handleMonitorsListing(w http.ResponseWriter, r *http.Request) {
@@ -474,15 +501,19 @@ func monitorHost(s string) string {
 	return s
 }
 
-// navWrap injects per-request NavMeta (the issue count and the active
-// nav section) into ctx so the Layout can render the nav without each
-// handler having to compute it. Every UI route goes through it,
-// including /status, which renders inside the same operator layout.
+// navWrap injects per-request NavMeta (the issue count, the active
+// nav section, the admin link and the active maintenance pause) into
+// ctx so the Layout can render the nav and the maintenance banner
+// without each handler having to compute them. Every UI route goes
+// through it, including /status, which renders inside the same
+// operator layout.
 func (s *Server) navWrap(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		meta := templates.NavMeta{
-			IssueCount: s.issueCount(r.Context()),
-			Active:     templates.NavSection(r.URL.Path),
+			IssueCount:   s.issueCount(r.Context()),
+			Active:       templates.NavSection(r.URL.Path),
+			AdminEnabled: s.adminEnabled(),
+			Maintenance:  s.maintenanceNotice(s.now()),
 		}
 		h(w, r.WithContext(templates.WithNav(r.Context(), meta)))
 	}
@@ -503,8 +534,10 @@ func (s *Server) issueCount(ctx context.Context) int {
 			}
 		}
 	}
-	if n, err := s.repo.CountKubeInvalid(ctx); err == nil {
-		count += n
+	if s.repo != nil {
+		if n, err := s.repo.CountKubeInvalid(ctx); err == nil {
+			count += n
+		}
 	}
 	if s.missingParents != nil {
 		count += len(s.missingParents.MissingParents())
@@ -531,7 +564,7 @@ func (s *Server) handleStatusIndex(w http.ResponseWriter, r *http.Request) {
 		entries = computeStatusPageStats(s.statusConfigs, monitors)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.StatusIndexPage(entries).Render(ctx, w)
+	_ = templates.StatusIndexPage(entries, s.maintenanceUntil(s.now())).Render(ctx, w)
 }
 
 // handleStatusBySlug renders one configured status page at
@@ -556,7 +589,7 @@ func (s *Server) handleStatusBySlug(w http.ResponseWriter, r *http.Request) {
 	sections := templates.BuildStatusSections(cfg, monitors)
 	stats := statsForPage(cfg, monitors)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.StatusPage(cfg, sections, stats).Render(ctx, w)
+	_ = templates.StatusPage(cfg, sections, stats, s.maintenanceUntil(s.now())).Render(ctx, w)
 }
 
 // statsForPage computes a single StatusPageStats for cfg — same metric

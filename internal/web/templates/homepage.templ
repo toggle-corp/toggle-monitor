@@ -85,7 +85,7 @@ func avatarColor(color string) string {
 // statusPageTile renders one status-page card on the /status index:
 // letter mark, name, slug, description, then a footer band carrying the
 // rollup badge and — only when something is wrong — a problem chip.
-templ statusPageTile(s StatusPageStats) {
+templ statusPageTile(s StatusPageStats, maintenanceUntil time.Time) {
 	{{ kind := pageBadgeKind(s) }}
 	<a href={ templ.URL("/status/" + s.Slug) } class="block border border-border rounded-lg overflow-hidden bg-bg transition-colors hover:border-border-strong focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
 		<div class="px-4 py-[15px] flex flex-col gap-3">
@@ -107,7 +107,7 @@ templ statusPageTile(s StatusPageStats) {
 			</div>
 		</div>
 		<div class="px-4 py-[11px] border-t border-hair flex items-center gap-2">
-			@Badge(statusTone(kind), statusBadgeLabel(kind))
+			@statusRollupBadge(kind, maintenanceUntil)
 			<span class="ml-auto flex flex-wrap justify-end gap-1">
 				@problemChip("down", s.Down, ToneDown)
 				@problemChip("paused", s.TemporaryPaused, ToneWarn)
@@ -202,7 +202,15 @@ type MissingParent struct {
 	LastSeen time.Time
 }
 
-templ Homepage(stats store.HomepageStats, alerts store.LatestAlertsListing, page, perPage int, mapping MappingHealth) {
+// LastMaintenance is the most recent ended maintenance pause, shown on
+// the homepage for a while after it ends (ADR-0020).
+type LastMaintenance struct {
+	StartedAt time.Time
+	EndedAt   time.Time
+	Reason    string
+}
+
+templ Homepage(stats store.HomepageStats, alerts store.LatestAlertsListing, page, perPage int, mapping MappingHealth, last *LastMaintenance) {
 	@Layout("Home") {
 		{{ tracked := trackedMonitors(stats) }}
 		@Eyebrow(fmt.Sprintf("Overview · %d %s", tracked, plural(tracked, "monitor", "monitors")))
@@ -214,6 +222,9 @@ templ Homepage(stats store.HomepageStats, alerts store.LatestAlertsListing, page
 			@MetricTileLink(ToneArchived, "ssl skipped", stats.SSLSkipped, "/monitors?ssl=ssl-skipped", false)
 			@MetricTileLink(ToneNeutral, "total", trackedMonitors(stats), "/monitors", false)
 		</div>
+		if last != nil {
+			@lastMaintenanceLine(*last)
+		}
 		if len(mapping.Invalid) > 0 {
 			@Banner(ToneDown) {
 				{ fmt.Sprint(len(mapping.Invalid)) } userMapping entr{ plural(len(mapping.Invalid), "y", "ies") } failed validation ·
@@ -241,6 +252,14 @@ templ Homepage(stats store.HomepageStats, alerts store.LatestAlertsListing, page
 			}
 		</div>
 	}
+}
+
+// lastMaintenanceLine is the quiet homepage note about the last
+// maintenance pause: when it started, how long it ran, and why.
+templ lastMaintenanceLine(m LastMaintenance) {
+	<p data-last-maintenance class="m-0 font-mono text-xs text-muted">
+		Last maintenance: <span class="text-ink tabular-nums">{ m.StartedAt.UTC().Format(time.RFC3339) }</span> <span class="text-dim">({ humanDuration(m.StartedAt) })</span>, { formatDuration(m.EndedAt.Sub(m.StartedAt)) }: <span class="text-ink break-words">{ m.Reason }</span>
+	</p>
 }
 
 // alertFeedRow is one entry of the homepage feed: what happened, to

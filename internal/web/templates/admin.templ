@@ -1,0 +1,272 @@
+package templates
+
+import (
+	"fmt"
+	"strconv"
+	"time"
+)
+
+// AdminPage renders /admin: the maintenance pause state, the form that
+// starts a pause (or extends and resumes the running one), and the
+// recent pause history (ADR-0020). Every form is a plain POST carrying
+// the CSRF token.
+templ AdminPage(v AdminView) {
+	@Layout("Admin") {
+		@Eyebrow("Admin · maintenance pause")
+		if v.Error != "" {
+			<div data-admin-error role="alert">
+				@Banner(ToneDown) {
+					<span class="text-ink">{ v.Error }</span>
+				}
+			</div>
+		} else if v.Notice != "" {
+			<div data-admin-notice role="status">
+				@Banner(ToneUp) {
+					<span class="text-ink">{ v.Notice }</span>
+				}
+			</div>
+		}
+		if v.Active != nil {
+			@adminActivePanel(v)
+		} else {
+			@adminPauseForm(v)
+		}
+		<section class="flex flex-col gap-2.5">
+			@SectionHeader("Recent pauses", fmt.Sprintf("last %d", len(v.Recent)))
+			if v.RecentErr != "" {
+				@Banner(ToneWarn) {
+					{ v.RecentErr }
+				}
+			} else if len(v.Recent) == 0 {
+				@EmptyState("No pauses yet") {
+					Every maintenance pause, with its reason, is listed here.
+				}
+			} else {
+				@adminHistoryTable(v)
+			}
+		</section>
+	}
+}
+
+// adminActivePanel is the running pause: its details, the extend form,
+// and the resume button.
+templ adminActivePanel(v AdminView) {
+	<section data-admin-state="paused" class="flex flex-col gap-2.5">
+		@SectionHeader("Current state", "")
+		@List("", false) {
+			@KeyValue("state", 120) {
+				@Badge(TonePaused, "paused")
+			}
+			@KeyValue("until", 120) {
+				@Timestamp(v.Active.Until)
+			}
+			@KeyValue("started", 120) {
+				@Timestamp(v.Active.StartedAt)
+			}
+			@KeyValue("reason", 120) {
+				<span class="whitespace-pre-wrap">{ v.Active.Reason }</span>
+			}
+			@KeyValue("alertmanager", 120) {
+				if v.Active.HoldAM {
+					held until the pause ends
+				} else {
+					forwarding
+				}
+			}
+			@KeyValue("extends", 120) {
+				{ strconv.Itoa(v.Active.ExtendCount) }
+			}
+		}
+		<div class="grid grid-cols-1 lg:grid-cols-[2fr_1fr] gap-4">
+			@Card("extend") {
+				<form method="post" action="/admin/extend" class="p-4 flex flex-col gap-3.5">
+					@csrfField(v.CSRFToken)
+					@windowIDField(v.Active.ID)
+					@durationPicker("extend", v.Form, v.MaxHours)
+					<p class="m-0 font-mono text-2xs text-faint">Adds the time to the current end, up to { strconv.Itoa(v.MaxHours) }h from now.</p>
+					<div>
+						@Button("primary", "submit") {
+							Extend pause
+						}
+					</div>
+				</form>
+			}
+			@Card("resume") {
+				<form method="post" action="/admin/resume" onsubmit="return confirm('Resume monitoring now?')" class="p-4 flex flex-col gap-3.5">
+					@csrfField(v.CSRFToken)
+					@windowIDField(v.Active.ID)
+					<p class="m-0 font-mono text-xs text-muted">Ends the pause now. Each monitor probes at its next normal tick.</p>
+					<div>
+						@Button("secondary", "submit") {
+							Resume now
+						}
+					</div>
+				</form>
+			}
+		</div>
+	</section>
+}
+
+// adminPauseForm starts a pause. The reason is required because static
+// credentials carry no identity: it is the only context the team gets.
+templ adminPauseForm(v AdminView) {
+	<section data-admin-state="running" class="flex flex-col gap-2.5">
+		@SectionHeader("Current state", "")
+		<div class="border border-border rounded-lg bg-bg px-4 py-3 flex items-center gap-2.5 font-mono text-xs text-muted">
+			@Badge(ToneUp, "running")
+			<span>Monitoring is running. No pause is active.</span>
+		</div>
+		@Card("start a pause") {
+			<form method="post" action="/admin/pause" class="p-4 flex flex-col gap-4">
+				@csrfField(v.CSRFToken)
+				@durationPicker("pause", v.Form, v.MaxHours)
+				<label class="flex flex-col gap-1.5">
+					<span class="font-mono text-2xs uppercase tracking-[.06em] text-faint">reason (required)</span>
+					<textarea
+						name="reason"
+						required
+						rows="3"
+						maxlength={ strconv.Itoa(v.MaxReasonLength) }
+						placeholder="e.g. cluster upgrade to 1.31"
+						class="w-full bg-transparent border border-border rounded-md px-3 py-2 font-mono text-[12.5px] text-ink placeholder:text-dim focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+					>{ v.Form.Reason }</textarea>
+				</label>
+				<label class="inline-flex items-center gap-2 font-mono text-xs text-ink w-fit cursor-pointer">
+					<input type="checkbox" name="hold_am" value="1" checked?={ v.Form.HoldAM } class="rounded border-border-strong accent-[--tm-accent]"/>
+					Also hold Alertmanager notifications
+				</label>
+				<p class="m-0 font-mono text-2xs text-faint">No uptime probe runs while paused. Held Alertmanager alerts still firing are posted when the pause ends.</p>
+				<div>
+					@Button("primary", "submit") {
+						Pause monitoring
+					}
+				</div>
+			</form>
+		}
+	</section>
+}
+
+// durationPicker is the preset hours as a segmented radio group plus a
+// custom hours field. A non-empty custom value wins over the preset.
+templ durationPicker(id string, f AdminForm, maxHours int) {
+	<fieldset class="flex flex-col gap-1.5 border-0 p-0 m-0">
+		<legend class="font-mono text-2xs uppercase tracking-[.06em] text-faint mb-1.5">duration</legend>
+		<div class="flex flex-wrap items-center gap-2">
+			<div class="inline-flex items-center rounded-md border border-border overflow-hidden font-mono text-xs font-semibold" role="radiogroup" aria-label="Preset duration">
+				for _, h := range MaintenancePresetHours {
+					<label class="relative cursor-pointer px-3 py-[7px] min-h-[34px] inline-flex items-center text-muted border-l border-border first:border-l-0 hover:bg-surface-hover hover:text-ink has-[:checked]:bg-surface-active has-[:checked]:text-ink has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-accent">
+						<input type="radio" name="hours" value={ strconv.Itoa(h) } checked?={ f.presetChecked(h) } class="sr-only"/>
+						{ strconv.Itoa(h) }h
+					</label>
+				}
+			</div>
+			<label class="inline-flex items-center gap-2 border border-border rounded-md px-3 py-[7px] min-h-[34px] font-mono text-[12.5px] focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent">
+				<span class="text-faint">custom</span>
+				<input
+					id={ id + "-custom-hours" }
+					type="number"
+					name="custom_hours"
+					min="0.25"
+					max={ strconv.Itoa(maxHours) }
+					step="any"
+					inputmode="decimal"
+					value={ f.CustomHours }
+					placeholder="hours"
+					class="w-[70px] border-0 bg-transparent outline-none text-ink font-mono text-[12.5px] placeholder:text-dim"
+				/>
+				<span class="text-faint">h</span>
+			</label>
+		</div>
+	</fieldset>
+}
+
+templ csrfField(token string) {
+	<input type="hidden" name={ CSRFFieldName } value={ token }/>
+}
+
+// windowIDField pins an extend or resume form to the pause it was
+// rendered for.
+templ windowIDField(id int64) {
+	<input type="hidden" name={ WindowIDFieldName } value={ strconv.FormatInt(id, 10) }/>
+}
+
+// adminHistoryTable lists the recent pauses, newest first.
+templ adminHistoryTable(v AdminView) {
+	@Table(adminHistoryCols) {
+		@TableRow(true, "") {
+			@TableHeadCell("") {
+				started (utc)
+			}
+			@TableHeadCell("") {
+				planned until
+			}
+			@TableHeadCell("") {
+				ended
+			}
+			@TableHeadCell("") {
+				how
+			}
+			@TableHeadCell("") {
+				ran
+			}
+			@TableHeadCell("") {
+				reason
+			}
+			@TableHeadCell("") {
+				am held
+			}
+			@TableHeadCell("") {
+				extends
+			}
+		}
+		for _, w := range v.Recent {
+			@adminHistoryRow(w, v.Now)
+		}
+	}
+}
+
+templ adminHistoryRow(w MaintenanceWindow, now time.Time) {
+	@TableRow(false, adminHistoryTone(w)) {
+		@TableCell("") {
+			@adminTableTime(w.StartedAt)
+		}
+		@TableCell("") {
+			@adminTableTime(w.Until)
+		}
+		@TableCell("") {
+			if w.EndedAt != nil {
+				@adminTableTime(*w.EndedAt)
+			} else {
+				@Dash()
+			}
+		}
+		@TableCell("") {
+			<span data-end-kind={ w.howEnded() }>{ w.howEnded() }</span>
+		}
+		@TableCell("") {
+			<span class="tabular-nums">{ formatDuration(w.ran(now)) }</span>
+		}
+		@TableCell("") {
+			<span class="font-sans text-[13px] break-words">{ w.Reason }</span>
+		}
+		@TableCell("") {
+			{ boolYesNo(w.HoldAM) }
+		}
+		@TableCell("") {
+			<span class="tabular-nums">{ strconv.Itoa(w.ExtendCount) }</span>
+		}
+	}
+}
+
+templ adminTableTime(t time.Time) {
+	<span class="tabular-nums whitespace-nowrap" title={ t.UTC().Format(time.RFC3339) }>{ t.UTC().Format(adminTableTimeLayout) }</span>
+}
+
+// adminHistoryTone washes the active window's row so it stands out
+// from the history.
+func adminHistoryTone(w MaintenanceWindow) Tone {
+	if w.EndedAt == nil {
+		return TonePaused
+	}
+	return ""
+}
