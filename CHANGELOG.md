@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.12.0](https://github.com/toggle-corp/toggle-monitor/compare/0.11.0..0.12.0) - 2026-12-06
+### Changes:
+
+#### 🚀  Features
+
+- *(alertmanager)* Hold notifications during maintenance with critical bypass - ([6c38ebd](https://github.com/toggle-corp/toggle-monitor/commit/6c38ebd1055d04ced8085577534e2c56054175df))
+- *(config)* Add admin block and critical AM match directive - ([b1629a2](https://github.com/toggle-corp/toggle-monitor/commit/b1629a2d08d665b4b836c8dc1da5d37527b6b3bb))
+- *(lifecycle)* Wire maintenance pause and Slack announcements - ([2472d11](https://github.com/toggle-corp/toggle-monitor/commit/2472d11b08bc84f295749ca83ab41b56733315f9))
+- *(maintenance)* Add global pause manager - ([66cfc15](https://github.com/toggle-corp/toggle-monitor/commit/66cfc15cba5da5ccf94fabb90e8a85759c369071))
+- *(scheduler)* Stop probes and notifications during maintenance - ([f8a6ec9](https://github.com/toggle-corp/toggle-monitor/commit/f8a6ec93b7fb7910ef7aa57229767898187772c6))
+- *(store)* Add maintenance windows and AM hold columns - ([9e745e7](https://github.com/toggle-corp/toggle-monitor/commit/9e745e738b7b822c603f52ad4cff1dc7d80bb9cf))
+- *(web)* Add /admin maintenance page - ([902bfe6](https://github.com/toggle-corp/toggle-monitor/commit/902bfe67dd838753f1a777e92c69f2b3b495e869))
+
+#### 🐛 Bug Fixes
+
+- *(web)* Bound CSRF issue time before uint64 conversion - ([7744636](https://github.com/toggle-corp/toggle-monitor/commit/7744636997c733be46051b13047c2fd156f90c98))
+
+#### 📚 Documentation
+
+- Document maintenance pause (ADR-0020) - ([2445362](https://github.com/toggle-corp/toggle-monitor/commit/244536200e2b1251ba885c8acf01de5920c6ac10))
+
+
 ## [0.11.0](https://github.com/toggle-corp/toggle-monitor/compare/0.10.0..0.11.0) - 2026-11-15
 ### Changes:
 
