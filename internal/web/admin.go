@@ -105,7 +105,11 @@ func newCSRFKey() []byte {
 // encoded.
 func (s *Server) csrfToken(issued time.Time) string {
 	var buf [8 + sha256.Size]byte
-	binary.BigEndian.PutUint64(buf[:8], uint64(issued.Unix()))
+	secs := issued.Unix()
+	if secs < 0 {
+		secs = 0
+	}
+	binary.BigEndian.PutUint64(buf[:8], uint64(secs))
 	mac := hmac.New(sha256.New, s.csrfKey)
 	mac.Write(buf[:8])
 	copy(buf[8:], mac.Sum(nil))
