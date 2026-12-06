@@ -32,6 +32,14 @@ envFromSecrets: []
 #   secret:
 #     name: toggle-monitor-sentry
 #     key: dsn
+# - name: ADMIN_USERNAME                      # required for /admin when config.inline.admin is set
+#   secret:
+#     name: toggle-monitor-admin
+#     key: username
+# - name: ADMIN_PASSWORD
+#   secret:
+#     name: toggle-monitor-admin
+#     key: password
 
 # By default the Deployment carries a `checksum/config` annotation
 # (sha256 of the rendered ConfigMap data) so any `helm upgrade` that

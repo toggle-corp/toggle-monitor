@@ -258,6 +258,15 @@ selfHealth:
   channel: ops-alerts                               # self-health notice channel; omit → metric + log only
   mention: <!subteam^S02ABCDEF34>                   # optional @mention on the degraded notice
 
+# ── Admin page ────────────────────────────────────────────────────────────────
+# /admin starts, extends and ends a global maintenance pause (ADR-0020).
+# Basic Auth against the two env vars below. If either is unset or empty,
+# /admin returns 404. Full reference: docs/config-schema.md §2d.
+# admin:
+#   usernameEnv: ADMIN_USERNAME                     # env var holding the username
+#   passwordEnv: ADMIN_PASSWORD                     # env var holding the password
+#   announceChannels: [ops-alerts]                  # optional; default: every slack.channels[] entry
+
 # ── Anchor host (ignored by validator) ────────────────────────────────────────
 x-monitor-defaults: &staticDefaults
   httpMethod: GET
@@ -446,6 +455,15 @@ alertmanager:
       config:
         slack: ops-critical
         notify: !override [ops-team, "<!channel>"]     # replace inherited notify; broadcast on critical
+
+    # ── Critical: bypass the maintenance hold and rate limit ───────
+    # `critical: true` posts the alert live even while a maintenance
+    # pause holds Alertmanager notifications, and skips the per-channel
+    # rate limiter. Resolves deepest-wins like `ignore`; a resolved
+    # `ignore: true` still wins. Routing (`slack`, `notify`) is
+    # unchanged.
+    - when: { alertname: "UPS*" }
+      critical: true
 
     # ── Multi-Alertmanager via externalURL ─────────────────────────
     # Same endpoint, multiple AMs: discriminate by the payload

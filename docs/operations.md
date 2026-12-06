@@ -24,8 +24,23 @@ The binary exposes a single HTTP listener on port `:8080`. Routes:
 | `GET /readyz` | none | `200 ready` only after Postgres connected + config loaded. `503 not ready` otherwise. Used by the readiness probe. |
 | `GET /metrics` | none | Prometheus exposition format. See [Metrics](#metrics) below. |
 | `GET /static/...` | none | Embedded CSS + assets. |
+| `GET /admin` | Basic | Maintenance pause state, the pause form, extend, resume, and the last 20 pauses. 404 when admin is disabled. |
+| `POST /admin/pause` | Basic + CSRF | Start a pause: duration (max 72h), reason, optional Alertmanager hold. |
+| `POST /admin/extend` | Basic + CSRF | Set a new end time for the active pause, capped at 72h from now. |
+| `POST /admin/resume` | Basic + CSRF | End the active pause now. |
 
-There is **no authentication** in v1. Restrict access via:
+Read-only pages have **no authentication**. `/admin` uses HTTP Basic
+Auth against `admin.usernameEnv` / `admin.passwordEnv` (see
+[`config-schema.md`](config-schema.md) §2d). If either env var is unset
+or empty, `/admin` returns 404 and startup logs that admin is disabled.
+Each write is a POST that carries a CSRF token and must come from the
+same origin: a POST with neither a `Sec-Fetch-Site` nor an `Origin`
+header is refused, so scripted clients must send one. Extend and resume
+name the pause the page was loaded for; if that pause has ended since,
+the page re-renders with 409 and the current state.
+
+Basic Auth sends credentials on every request, so serve the UI over
+TLS. Restrict access to the read-only pages via:
 - The Ingress's network policy (e.g. `nginx.ingress.kubernetes.io/whitelist-source-range`).
 - A private LoadBalancer.
 - `kubectl port-forward` for ad-hoc access.
@@ -36,7 +51,7 @@ There is **no authentication** in v1. Restrict access via:
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `toggle_monitor_checks_total` | counter | `monitor`, `status="ok|fail|paused"` | Probes performed per monitor, partitioned by outcome. `paused` covers the dependsOn short-circuit. |
+| `toggle_monitor_checks_total` | counter | `monitor`, `status="ok|fail|paused|maintenance"` | Probes performed per monitor, partitioned by outcome. `paused` covers the dependsOn short-circuit; `maintenance` counts ticks skipped or discarded by a maintenance pause. |
 | `toggle_monitor_check_duration_seconds` | histogram | `monitor` | Wall-clock duration of each probe per monitor. |
 | `toggle_monitor_active_incidents` | gauge | `type="uptime|ssl"`, `monitor` | `1` while an incident is open, `0` while resolved. |
 | `toggle_monitor_config_load_total` | counter | `result="success|fail"` | Registered; **not yet incremented in v0.1**. Tracked as a follow-up. |
@@ -47,6 +62,8 @@ There is **no authentication** in v1. Restrict access via:
 | `toggle_monitor_worker_last_tick_seconds` | gauge | — | Unix time of the most recent check completion (success or failure). Drives the heartbeat liveness criterion. |
 | `toggle_monitor_self_degraded` | gauge | — | `1` while the monitor considers itself blind (self-health degraded mode, ADR-0008), `0` otherwise. Emitted independently of Slack. |
 | `toggle_monitor_self_degraded_entries_total` | counter | — | Number of times the monitor entered self-health degraded mode. |
+| `toggle_monitor_maintenance_active` | gauge | — | `1` while a global maintenance pause is active, `0` otherwise (ADR-0020). |
+| `toggle_monitor_maintenance_until_seconds` | gauge | — | Unix time the active pause ends, `0` when none is active. |
 | `toggle_monitor_issues` | gauge | `source="kube-invalid\|slack-mapping\|missing-parent\|annotation"` | Operator-actionable issues currently detected — the same four sections `/issues` renders (ADR-0010). Refreshed once a minute. Zero is published, not dropped, so an alert on it can resolve. A source that can't read its input holds its last value rather than writing a zero. |
 
 Plus the Go runtime + process collectors via
@@ -291,6 +308,10 @@ Behavior:
   services accept the same path).
 - On graceful shutdown the binary sends one final
   `{"event":"shutdown"}` POST to `url`.
+- During a maintenance pause the stall check is skipped (no probe
+  runs, so `lastTick` stops moving), and every POST goes to `url`.
+  After the pause the worker gets the full liveness threshold, counted
+  from the last beat that saw the pause, to complete its first check.
 
 Omit the `heartbeat:` block to disable the loop entirely.
 
@@ -588,18 +609,97 @@ hides it by default (use `?archived=true` to surface).
 
 ### Maintenance window
 
-There is no first-class maintenance mode in v1. The recommended
-shape:
+Use the global maintenance pause on `/admin` (ADR-0020). It needs the
+`admin:` block and both env vars set (see
+[`config-schema.md`](config-schema.md) §2d).
 
-1. Pre-pause the healthchecks.io check (so the deadman doesn't fire
-   while you're scaled to zero).
+**Pause.** Open `/admin`, pick a duration (1h, 2h, 4h, 8h, 24h, or
+custom hours up to 72h) and enter a reason (up to 500 characters).
+The reason is the only context the team gets, since the credentials
+carry no identity. There is no indefinite pause: every pause ends on
+its own at expiry.
+
+While the pause is active:
+
+- No uptime probe runs and nothing about uptime is recorded or posted.
+  A probe in flight when the pause starts is discarded.
+- Open incidents freeze as they are. Pending monitors that were never
+  announced are dropped without a post. No digest reminders,
+  promotions, on-demand parent probes or self-health notices.
+- Kube removal notices keep posting.
+- Alertmanager alerts keep posting unless the pause was started with
+  **Also hold Alertmanager notifications** (see below).
+- The heartbeat skips its stall check, so the external deadman stays
+  quiet.
+
+**Extend.** Sets a new end time, capped at 72h from now. The AM hold
+setting stays as it was.
+
+**Resume.** Ends the pause now. Otherwise it ends at expiry. If the pod
+was down at expiry, the window closes at the next startup and is
+announced then. On either end, each monitor runs at its next normal
+tick with no grace period and resolves or continues its incident.
+`downtime_seconds` for an incident open across the pause includes the
+pause. Reminder timers shift by the pause span, for a monitor announced
+on its own (critical, or in individual mode) as for a digest, so the
+pause neither fires a catch-up reminder nor counts toward the next one:
+a monitor last reminded 10 minutes before a 30-minute pause, with a
+20-minute `reminderInterval`, sends its next reminder 10 minutes after
+the pause ends. This holds across a pod restart during the pause, or
+while the pod was down at expiry. Only the latest pause shifts a
+monitor's timer: if a monitor commits no check between two pauses
+(held by `dependsOn`, say), the earlier one still counts. SSL expiry
+reminders do not shift.
+
+**Alertmanager hold.** The checkbox is off by default and fixed for the
+life of the pause. When on, alerts are stored but not posted. At the
+end a flush posts held alerts still firing (with a note giving when
+they fired), applies held resolves to their existing messages, skips
+alerts that fired and resolved inside the window, and respects
+`rateLimit.perChannel`. See
+[`alertmanager.md`](alertmanager.md#hold-during-maintenance).
+
+**Announcements.** Pause, extend, resume and expiry each post to Slack
+with the reason and end time, to `admin.announceChannels` or to every
+configured channel. The end announcement includes the AM flush counts
+when the hold was on. They go out just after the change is saved, not
+inside the admin request, so the page returns before Slack answers. A
+failed post is logged (`maintenance: subscriber failed`) and not
+retried. Announcements still queued at shutdown get until the shutdown
+deadline; any left are logged (`maintenance: events not delivered`).
+
+**Where it shows:**
+
+- Every internal UI page shows a banner while paused: end time,
+  relative time, reason, and whether AM is held.
+- The homepage shows the last pause (date, duration, reason) for 7 days
+  after it ends.
+- `/status/{slug}` shows "Maintenance until <time>", which outranks
+  Operational and Degraded. It omits the reason.
+- History lives in the `maintenance_windows` table; `/admin` lists the
+  last 20 pauses.
+
+**Alert on a long pause.** A pause during a real outage hides it.
+Suggested rules:
+
+```promql
+# A pause has been active for the last 8h.
+min_over_time(toggle_monitor_maintenance_active[8h]) == 1
+
+# A pause is set to run more than 24h from now.
+toggle_monitor_maintenance_active == 1
+and toggle_monitor_maintenance_until_seconds - time() > 86400
+```
+
+**Without `/admin`.** Scaling to zero still works, but state
+transitions while scaled to zero are lost, and the healthchecks.io
+check needs pausing by hand first:
+
+1. Pause the healthchecks.io check.
 2. `kubectl scale deploy/<release> --replicas=0`.
 3. Do the maintenance.
 4. `kubectl scale deploy/<release> --replicas=1`.
 5. Resume the healthchecks.io check.
-
-State transitions that occurred while scaled-to-zero are lost (the
-worker wasn't running to observe them).
 
 ## See also
 

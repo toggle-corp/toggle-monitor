@@ -51,6 +51,31 @@ runtime constant-time-compares against the inbound `Authorization`
 header. The receiver fails to start if the env var is unset or
 empty.
 
+### Critical alerts
+
+`critical:` is a rule-level directive beside `ignore:`. It resolves the
+same way: the deepest matching rule that sets it wins, so a nested rule
+can set `critical: false` to opt a subset back out. It does not change
+routing.
+
+```yaml
+    - when: { alertname: "UPS*" }
+      critical: true
+```
+
+A resolved `critical: true` does two things:
+
+- The alert skips the [maintenance hold](#hold-during-maintenance). It
+  posts and resolves live during a held pause.
+- The alert skips the per-channel rate limiter (`rateLimit.perChannel`).
+  It is never throttled and spends none of the channel's budget, so a
+  burst of critical alerts cannot crowd out the others.
+
+A resolved `ignore: true` wins over `critical:`; an ignored alert never
+posts. The deciding rule is marked `[critical]` in the rule chain shown
+on `/alerts`. Each delivery is decided from the current tree, so a
+config change applies to the next delivery of an alert already open.
+
 ### Routing from namespace annotations
 
 If your namespaces already declare who owns them — the same
@@ -265,7 +290,10 @@ have hit.
   50 pods firing `HighCPU` produces 50 Slack messages, widen
   `group_by` here — most teams want `group_by: [alertname]` at
   minimum so per-pod variation collapses into one notification
-  before it ever reaches the webhook.
+  before it ever reaches the webhook. Alerts that resolve
+  `critical: true` bypass the limiter (see
+  [Critical alerts](#critical-alerts)), so keep that directive to a
+  few low-volume alerts.
 
 - **Null-route `Watchdog`.** kube-prometheus-stack ships a
   `Watchdog` alert that fires every 30s as a keep-alive ("if you see
@@ -404,12 +432,103 @@ Sample firing payload (minimal valid v4 webhook):
 }
 ```
 
+## Hold during maintenance
+
+A global maintenance pause ([ADR-0020](./adr/0020-global-maintenance-pause.md))
+stops uptime probes, not this receiver. By default Alertmanager alerts
+keep posting to Slack during a pause. To silence them too, tick **Also
+hold Alertmanager notifications** when starting the pause on `/admin`.
+The choice is fixed for the life of the pause; extending keeps it.
+
+While held, the receiver stores every alert as usual and sends nothing
+to Slack:
+
+- A firing alert is stored with `held_at` set and no Slack post. It
+  shows on `/alerts` as usual.
+- A resolve for an alert posted before the pause marks the row resolved
+  and sets `resolve_held_at`. The parent edit and thread reply wait.
+- A firing alert whose row has no `slack_ts` from before the pause (a
+  crash between insert and post) is held too, and posted by the flush.
+- A late resolve with no open row is dropped. Outside a pause the same
+  delivery posts the late-resolve banner; during a hold there is no
+  parent to edit and the banner would be noise.
+
+When the pause ends (resume or expiry), a flush runs through the normal
+per-channel rate limiter:
+
+- Held alerts still firing are posted, with a note giving the time they
+  fired during maintenance.
+- Held resolves get their parent edit and thread reply.
+- Alerts that fired and resolved inside the window are not posted. They
+  stay in `/alerts`.
+- Alerts over `rateLimit.perChannel` get the usual throttle notice and
+  stay stored.
+
+The end-of-pause announcement reports how many held alerts were posted
+and how many resolved during the window, for example `AM: 3 held alerts
+posted, 7 resolved during maintenance`. It appends `, N throttled` when
+the rate limiter dropped posts and `, N failed to post` when Slack
+calls failed.
+
+- A Slack failure a retry can fix (a transient error, or a token or
+  scope error the operator fixes) leaves the row unreleased. The flush
+  is retried every minute while the gate is open, until no such row is
+  left; startup and the end of a later held pause also flush. AM's next
+  repeat-firing posts a still-firing row too.
+- A permanent Slack failure releases the row and counts it under
+  `failed to post`; it is not retried. Permanent means the message or
+  channel is gone or unreachable (`message_not_found`,
+  `channel_not_found`, `not_in_channel`, `is_archived`, or an
+  unrecognised error code) or Slack rejected the payload
+  (`invalid_blocks` and similar).
+- Once the flush's parent edit lands, the row is released. If the thread
+  reply then fails, it is not retried. If a flush post lands but
+  recording its `slack_ts` fails, AM's next repeat-firing can post the
+  alert a second time; this is the at-most-twice delivery of
+  [ADR-0005](./adr/0005-alertmanager-webhook-receiver.md).
+- Deliveries between the pause end and the flush: a repeat-firing of a
+  held, unposted row posts it once, with the maintenance note, and
+  releases it, so the flush skips it. A resolve of such a row posts
+  nothing, as for an alert that fired and resolved inside the window.
+- A redelivered resolve after the pause (AM lost the 2xx, or a batch
+  failed and AM retried it) posts nothing when the alert's latest row
+  was closed by the hold: either it fired and resolved inside the window
+  and was never posted, or its resolve was held for the flush. Outside a
+  hold, a resolve with no open row still posts the late-resolve banner.
+- A delivery racing the end of a hold is never lost: the flush lists
+  held rows only after every delivery that passed the hold check has
+  written its held marker. A delivery that passed the check just before
+  a hold began still posts to Slack; the receiver waits for such
+  deliveries when the pause starts, so none is still in flight once the
+  start has been handled.
+
+Critical alerts (resolved `critical: true`, see
+[Critical alerts](#critical-alerts)) are not held:
+
+- A critical firing alert posts at once, with a
+  `🚨 Critical: posted during maintenance` context line. The row gets
+  `hold_bypassed_at`, never `held_at`, and the line stays on the parent
+  when its resolve edits it, during the pause or after.
+- A critical resolve edits the parent and replies in its thread at once.
+  It never gets `resolve_held_at`.
+- Outside a held pause a critical alert posts like any other, with no
+  extra line.
+- A row held before a config change made its alert critical keeps the
+  usual treatment. The flush posts it through the rate limiter with the
+  "fired during maintenance" note only. If a repeat-firing arrives
+  during the pause first, that delivery is critical and posts it at
+  once with both notes.
+
+To mute Alertmanager alone during maintenance, without pausing uptime
+probes, use an Alertmanager silence instead.
+
 ## Troubleshooting
 
 | Symptom | First diagnostic |
 |---|---|
 | AM logs show 401 on the webhook | Token mismatch. Confirm `ALERTMANAGER_WEBHOOK_TOKEN` in toggle-monitor matches the AM-side `credentials_file` byte-for-byte (trailing newlines in the file count). |
 | AM logs show 413 | Traefik buffering middleware missing or set below 10 MiB. See [Traefik ingress middleware](#traefik-ingress-middleware). |
+| AM webhook succeeds during a maintenance pause but no Slack message | The pause was started with the Alertmanager hold. The alert posts when the pause ends, if still firing. See [Hold during maintenance](#hold-during-maintenance). |
 | AM webhook succeeds (`/alerts` shows the row) but no Slack message | Check toggle-monitor logs for `am.webhook.batch.partial_failure` or `am.alert.rate_limited`. Likely `rateLimit.perChannel` engaged or a Slack API outage. |
 | Slack message lands but the parent does not get edited on resolve | `send_resolved: true` missing on the AM-side webhook config. |
 | Duplicate Slack messages for one alert | Likely toggle-monitor crashed mid-batch; AM redelivered; the at-most-twice path re-posted (documented in ADR-0005 §"Identity & idempotency"). Acceptable as a once-per-crash event. If it's persistent, check that the partial unique index on `am_alerts(fingerprint) WHERE ended_at IS NULL` is present (migration 0013). |

@@ -271,6 +271,40 @@ failure is the dominant real case.
 
 ---
 
+## 2d. Admin page (optional, ADR-0020)
+
+Enables `/admin`, the authenticated page that starts, extends and ends a
+global maintenance pause. Authoritative design:
+[ADR-0020](./adr/0020-global-maintenance-pause.md).
+
+```yaml
+admin:                                      # optional; omit to disable /admin
+  usernameEnv: ADMIN_USERNAME               # env var holding the Basic Auth username
+  passwordEnv: ADMIN_PASSWORD               # env var holding the Basic Auth password; SecretString-masked in logs
+  announceChannels: [ops-alerts]            # optional; default: every slack.channels[] entry
+```
+
+| Field | Type | Required | Constraint | Notes |
+|---|---|---|---|---|
+| `admin.usernameEnv` | string | — | env var name regex `^[A-Z][A-Z0-9_]*$` | Basic Auth username, compared in constant time. |
+| `admin.passwordEnv` | string | — | env var name regex `^[A-Z][A-Z0-9_]*$` | Basic Auth password, compared in constant time. Held as a `SecretString`. |
+| `admin.announceChannels` | list[string] | — | each entry resolves to a `slack.channels[].slug` | Channels that receive the pause, extend, resume and expiry announcements. Empty or omitted → every configured channel, each posted once. |
+
+**Enabled only when both env vars resolve.** If the block is absent, or
+either env var is unset or empty at startup, admin is disabled: `/admin`
+returns 404, the nav hides the admin link, and startup logs that admin is
+disabled. An unset env var is not a startup error here, unlike
+`tokenEnv` / `database.passwordEnv`.
+
+**Validation errors** (refuse to start):
+- `usernameEnv` or `passwordEnv` fails the env var name regex.
+- An `announceChannels` entry that is not a `slack.channels[].slug`.
+
+Feed the two values from a Kubernetes Secret through the chart's
+`envFromSecrets` (see `deploy/helm/toggle-monitor/values.yaml`).
+
+---
+
 ## 3. Groups
 
 ```yaml
@@ -959,6 +993,11 @@ alertmanager:
         labels: { severity: "critical" }
       config:
         slack: ops-critical
+
+    # UPS alerts post even during a held maintenance pause and are
+    # never rate-limited.
+    - when: { alertname: "UPS*" }
+      critical: true
 ```
 
 The receiver's pipeline is deliberately thin — it persists per-fingerprint, posts to Slack, edits the parent message on resolve. AM alerts are not monitor probes; they share the `slack.channels[]` / `slack.userMapping` config but do not participate in `alert.Apply`, `coalesce.Manager`, or the `MonitorRow` machinery.
@@ -986,6 +1025,7 @@ The receiver's pipeline is deliberately thin — it persists per-fingerprint, po
 | `alertmanager.match[].config.notifyOverrideFrom` | object | — | see below | Sources `notify`; replaces the baseline at this rule's position. |
 | `alertmanager.match[].nested` | list[rule] | — | each entry follows the same rule shape | Recursive. |
 | `alertmanager.match[].ignore` | bool | — | default unset | Cascades like a scalar; deepest matching rule wins. Resolved `true` → no Slack post, no `am_alerts` row. |
+| `alertmanager.match[].critical` | bool | — | default unset | Cascades like `ignore`; deepest matching rule wins. Resolved `true` → the alert skips the maintenance hold and the per-channel rate limiter, and spends none of the limiter's budget ([ADR-0020](./adr/0020-global-maintenance-pause.md)). A resolved `ignore: true` still wins. Shown as `[critical]` in the rule chain. |
 | `alertmanager.match[].final` | bool | — | requires non-empty `when:` | Halts the tree walk after descending into this rule's `nested:`. |
 
 ### Annotation value sources under `alertmanager.match`
@@ -1078,6 +1118,7 @@ The receiver inherits `slack.channels[]` and `slack.userMapping` — no new Slac
 - `groups`, `monitors`
 - `statusPages`
 - `alertmanager`
+- `admin`
 - `x-*` — ignored (docker-compose-style anchor host)
 
 **Validator behavior:**

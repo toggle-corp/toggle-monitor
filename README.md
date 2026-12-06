@@ -185,8 +185,9 @@ A complete production install needs:
    `slack.tokenSecret.name`.
 3. **`stakater/reloader`** (or equivalent) so config edits trigger
    a rolling restart.
-4. **An Ingress** restricted to your internal network — there is
-   **no auth in v1**.
+4. **An Ingress** restricted to your internal network. Read-only
+   pages have no auth; `/admin` uses Basic Auth and stays off until
+   `admin.usernameEnv` and `admin.passwordEnv` resolve.
 5. **(Optional) kube-prometheus-stack** to scrape `/metrics` via the
    chart's `ServiceMonitor` (`serviceMonitor.enabled=true`).
 6. **(Optional) ArgoCD** to drive the install. The chart includes a

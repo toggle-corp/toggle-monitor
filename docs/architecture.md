@@ -252,6 +252,46 @@ incident was attempted (it was paused out of the dispatcher's pending
 pool), its first failing resumed tick routes an `EventOpen` to the
 dispatcher without recording a second open.
 
+### Maintenance overlay (ADR-0020)
+
+A global maintenance pause is not a monitor status. It sits above every
+state machine as an overlay and never writes `monitors.status`, so
+`temporary-paused` and every open incident keep their own state
+underneath it.
+
+- **State.** One row in `maintenance_windows` with `ended_at IS NULL`
+  is the active pause; a partial unique index allows one at most.
+  `maintenance.Manager` caches it in process, so hot paths read it
+  without a query. The manager ends a window whose `until` has passed
+  within seconds, and again at startup for a window that expired while
+  the pod was down.
+- **Gates.** The scheduler checks the pause at the top of `Tick`,
+  before each probe attempt and each `temporary-paused` write, and
+  again inside `CommitCheck`'s `decide`, which also rejects a result a
+  whole pause started under (`LastPauseStart`). A probe in flight when
+  the pause starts is discarded. The coalesce evaluator, the on-demand
+  parent probe, the self-health notifier and the heartbeat stall check
+  all stand still while it holds, and the evaluator re-reads it before
+  each post. Kube removal notices keep posting.
+- **Events.** Changes are written and cached under the manager's lock;
+  subscribers run afterwards on one ordered worker goroutine, so Slack
+  latency never reaches the admin request or startup.
+- **Resume.** Nothing is replayed. Each monitor runs at its next normal
+  tick and resolves or continues its incident from the state it held
+  before the pause. On a down monitor's first committed check after the
+  pause (its `last_checked_at` predates the newest pause's start), the
+  scheduler moves `last_reminder_at` forward by the part of the pause
+  after it, under the row lock and in the same write, so the pause does
+  not count toward the next reminder. That write moves
+  `last_checked_at` past the pause, so the shift runs once. Only the
+  newest pause is known (`LastPauseSpan`); an older one a monitor sat
+  through without a committed check still counts. SSL reminders are not
+  shifted: their cadence tracks the certificate's real expiry.
+
+`temporary-paused` is per monitor, driven by `dependsOn`, and written
+to the row. The overlay is global, operator-driven through `/admin`,
+time-boxed (72h cap) and kept out of the row.
+
 ## Single-replica rationale
 
 The worker is a single in-process loop on purpose:
