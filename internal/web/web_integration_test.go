@@ -552,7 +552,7 @@ func TestStatusIndex_listsConfiguredPages(t *testing.T) {
 	iMango := strings.Index(body, `href="/status/mango"`)
 	iApple := strings.Index(body, `href="/status/apple"`)
 	iZebra := strings.Index(body, `href="/status/zebra"`)
-	if !(iMango < iApple && iApple < iZebra) {
+	if iMango >= iApple || iApple >= iZebra {
 		t.Errorf("status pages not in config order: mango=%d apple=%d zebra=%d", iMango, iApple, iZebra)
 	}
 }

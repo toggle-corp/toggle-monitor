@@ -714,7 +714,7 @@ func TestListMonitors_tagsFilterIsAndContainment(t *testing.T) {
 		return m
 	}
 	got := gotSlugs(listing)
-	if !(got["a"] && got["b"]) || got["c"] || got["d"] {
+	if !got["a"] || !got["b"] || got["c"] || got["d"] {
 		t.Errorf("Tags=[prod]: got %v, want {a,b}", got)
 	}
 
