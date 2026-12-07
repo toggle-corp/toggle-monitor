@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.13.0](https://github.com/toggle-corp/toggle-monitor/compare/0.12.0..0.13.0) - 2026-12-07
+### Changes:
+
+#### 🚀  Features
+
+- *(maintenance)* Add pause label and pre-resume reminder - ([eaa1993](https://github.com/toggle-corp/toggle-monitor/commit/eaa19937284cf1168f2edfb8dc74d6de93267fa0))
+
+#### 🐛 Bug Fixes
+
+- *(alertmanager)* Exempt parent resolves from the rate limiter - ([02b8edb](https://github.com/toggle-corp/toggle-monitor/commit/02b8edbff9c6675dab5be832508201d566073523))
+
+#### 🎨 Styling
+
+- *(test)* Simplify negated conditions flagged by staticcheck - ([912f231](https://github.com/toggle-corp/toggle-monitor/commit/912f231d1114783aef911f3e8ada7e91c0409215))
+
+
 ## [0.12.0](https://github.com/toggle-corp/toggle-monitor/compare/0.11.0..0.12.0) - 2026-12-06
 ### Changes:
 
