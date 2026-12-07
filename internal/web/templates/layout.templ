@@ -178,7 +178,7 @@ templ themeSwitcherCell(pref, glyph, label string) {
 templ MaintenanceBanner(m MaintenanceNotice, adminEnabled bool) {
 	<div data-maintenance-banner>
 		@Banner(TonePaused) {
-			<span class="text-ink font-semibold">Monitoring paused</span> until <span class="font-mono tabular-nums text-ink">{ m.Until.UTC().Format(time.RFC3339) }</span> <span class="text-dim">({ humanDuration(m.Until) })</span>: <span data-maintenance-reason class="text-ink break-words">{ m.Reason }</span>
+			<span data-maintenance-label class="text-ink font-semibold">{ m.DisplayLabel() } paused</span> until <span class="font-mono tabular-nums text-ink">{ m.Until.UTC().Format(time.RFC3339) }</span> <span class="text-dim">({ humanDuration(m.Until) })</span>: <span data-maintenance-reason class="text-ink break-words">{ m.Reason }</span>
 			if m.HoldAM {
 				<span class="ml-1">
 					@Chip(ToneWarn) {

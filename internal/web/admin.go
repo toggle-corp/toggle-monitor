@@ -36,6 +36,10 @@ type MaintenanceManager interface {
 // untyped nil, not a nil *maintenance.Manager.
 func (s *Server) SetMaintenance(m MaintenanceManager) { s.maint = m }
 
+// SetMaintenanceLabel sets what the maintenance banner says is paused
+// ("tc-talos monitoring paused"). Empty means "Monitoring".
+func (s *Server) SetMaintenanceLabel(label string) { s.maintLabel = label }
+
 // SetAdminCredentials sets the HTTP Basic Auth pair for /admin. When
 // the pair is not Enabled, every /admin route returns 404 and the nav
 // hides the Admin link. Only SHA-256 digests of the pair are kept.
@@ -384,7 +388,7 @@ func (s *Server) maintenanceNotice(now time.Time) *templates.MaintenanceNotice {
 	if !ok {
 		return nil
 	}
-	return &templates.MaintenanceNotice{Until: win.Until, Reason: win.Reason, HoldAM: win.HoldAM}
+	return &templates.MaintenanceNotice{Label: s.maintLabel, Until: win.Until, Reason: win.Reason, HoldAM: win.HoldAM}
 }
 
 // maintenanceUntil is the active pause's end for the status pages, the

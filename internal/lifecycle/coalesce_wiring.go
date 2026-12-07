@@ -64,6 +64,35 @@ func (p *digestPoster) Reply(ctx context.Context, channelSlug, ts string, blocks
 	return err
 }
 
+// PostAnnouncement posts a maintenance message to channelSlug: as a
+// reply in thread when its TS is set and the slug still maps to the
+// thread's channel, otherwise top level. It returns the channel ID and
+// ts of the posted message.
+func (p *digestPoster) PostAnnouncement(ctx context.Context, channelSlug string, msg slack.ParentMessage, thread announceThread) (string, string, error) {
+	ch, ok := p.channels(channelSlug)
+	if !ok {
+		return "", "", fmt.Errorf("slack channel slug %q is not registered", channelSlug)
+	}
+	in := slack.PostMessageInput{
+		ChannelID:   ch.ID,
+		Blocks:      msg.Blocks,
+		Attachments: msg.Attachments,
+	}
+	if thread.TS != "" && thread.ChannelID == ch.ID {
+		in.ThreadTS = thread.TS
+		in.ReplyBroadcast = thread.Broadcast
+	}
+	res, err := p.client.PostMessage(ctx, ch.Token, in)
+	if err != nil {
+		return "", "", err
+	}
+	channelID := res.Channel
+	if channelID == "" {
+		channelID = ch.ID
+	}
+	return channelID, res.TS, nil
+}
+
 // groupSinkAdapter adapts *coalesce.Manager to scheduler.GroupSink,
 // translating the scheduler's GroupMember into coalesce.MemberInfo.
 // detailURL fills MemberInfo.DetailURL, the per-monitor link the

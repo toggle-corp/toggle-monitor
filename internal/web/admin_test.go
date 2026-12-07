@@ -683,3 +683,20 @@ func TestBanner_hiddenOncePastUntil(t *testing.T) {
 		t.Error("a window past its Until should show the idle state")
 	}
 }
+
+func TestBanner_usesConfiguredLabel(t *testing.T) {
+	srv, h := newAdminServer(&fakeMaint{active: pausedWindow()})
+	_, body := adminGet(h, "/admin", true)
+	if !strings.Contains(body, "Monitoring paused</span>") {
+		t.Error("without a label the banner says Monitoring paused")
+	}
+
+	srv.SetMaintenanceLabel("tc-talos <b>monitoring</b>")
+	_, body = adminGet(h, "/admin", true)
+	if !strings.Contains(body, "tc-talos &lt;b&gt;monitoring&lt;/b&gt; paused</span>") {
+		t.Errorf("banner should carry the escaped label; body:\n%s", body)
+	}
+	if strings.Contains(body, "Monitoring paused") {
+		t.Error("the label replaces the default subject")
+	}
+}

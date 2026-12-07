@@ -149,7 +149,35 @@ a config change made it critical gets the normal flush.
 
 Pause, extend, resume and expiry each post to Slack with the reason and
 end time. They go to every configured channel unless
-`admin.announceChannels` lists slugs, each posted once.
+`admin.announceChannels` lists slugs, each posted once. `admin.label`
+(default "Monitoring") is the subject of every title and of the UI
+banner, so a team running several instances can tell them apart.
+
+The pause post is top level, and its ts is stored per channel in
+`maintenance_announcements`. Later messages of the window reply in that
+thread: extend and the resume reminder as plain replies, resume and
+expiry also sent to the channel. With no stored ts, or when the slug
+now maps to another Slack channel, the message posts top level.
+
+### Resume reminder
+
+`admin.resumeReminder.before` (default 30m, 0 disables) before the end,
+a reminder replies in the pause thread with the end time, a link to
+`/admin` and the `resumeReminder.notify` mentions. It is armed only
+when `before` fits after the moment the end time was set: the start for
+a new pause, the extend for an extended one. An extend after the
+reminder arms one for the new end time. Resume and expiry send none.
+
+The manager's expiry loop checks for a due reminder. It claims it by
+setting `maintenance_windows.reminded_until` to the window's `until` in
+a conditional update, then queues it on the event worker, so it stays
+ordered with extend and resume. Delivery is at most once per `until`:
+the claim is committed before the post, so a restart never sends a
+second one, and a crash between claim and post, or a failed post,
+loses it. A reminder is a nudge, and a duplicate in the channel is
+worse than a rare miss. A pod down at the due time and up before the
+end sends it late, once. A queued reminder whose window ended or moved
+its end time before delivery is dropped.
 
 ### Admin page and auth
 
@@ -197,3 +225,4 @@ enabled.
 - `internal/alertmanager/handler.go`: hold gate and resume flush
 - `internal/web`: `/admin`, banner, status page state
 - `internal/migrate/migrations/0015_maintenance.up.sql`
+- `internal/migrate/migrations/0016_maintenance_reminder.up.sql`

@@ -124,6 +124,9 @@ type PostMessageInput struct {
 	Blocks      []Block      `json:"blocks,omitempty"`
 	Attachments []Attachment `json:"attachments,omitempty"`
 	ThreadTS    string       `json:"thread_ts,omitempty"` // empty = new parent
+	// ReplyBroadcast also shows a thread reply in the channel ("Also
+	// send to channel"). Read only with ThreadTS.
+	ReplyBroadcast bool `json:"reply_broadcast,omitempty"`
 }
 
 // PostMessageResult mirrors the slim shape of chat.postMessage's

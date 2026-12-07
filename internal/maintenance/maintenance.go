@@ -7,6 +7,18 @@
 // Alertmanager handler) read it without a query, persists every change
 // to maintenance_windows, ends a window whose Until has passed, and
 // tells subscribers about each change.
+//
+// With a resume reminder lead time set, Manager also tells subscribers
+// once the active window is that close to its Until (EventReminder).
+// The reminder is armed only when the lead time fits inside the window
+// as it stood when its Until was set: Until-before after StartedAt for
+// a new window, and after the moment of the extend for an extended one.
+// An extend after the reminder went out arms a new one for the new
+// Until. The claim (maintenance_windows.reminded_until) is written
+// before the event is queued, so a reminder is delivered at most once
+// per Until value, across restarts; a crash between the claim and the
+// post loses that reminder rather than sending it twice. A process
+// started after the due time but before Until sends it late, once.
 package maintenance
 
 import (
@@ -69,6 +81,9 @@ type Window struct {
 	Reason      string
 	ExtendCount int
 	HoldAM      bool
+	// RemindedUntil is the Until value the resume reminder was sent, or
+	// skipped, for. Nil when none was.
+	RemindedUntil *time.Time
 }
 
 // EventKind names a change to the pause.
@@ -79,6 +94,9 @@ const (
 	EventExtended EventKind = "extended"
 	EventResumed  EventKind = "resumed"
 	EventExpired  EventKind = "expired"
+	// EventReminder tells subscribers the active window ends within the
+	// resume reminder lead time. It is not a change to the window.
+	EventReminder EventKind = "reminder"
 )
 
 // Ended reports whether the event closes the window.
@@ -111,10 +129,11 @@ type Subscriber func(ctx context.Context, ev Event) (summary string, err error)
 // Store is the persistence seam. *store.Repo satisfies it.
 type Store interface {
 	StartMaintenanceWindow(ctx context.Context, startedAt, until time.Time, reason string, holdAM bool) (store.MaintenanceWindow, error)
-	ExtendMaintenanceWindow(ctx context.Context, id int64, until time.Time) (store.MaintenanceWindow, error)
+	ExtendMaintenanceWindow(ctx context.Context, id int64, until time.Time, skipReminder bool) (store.MaintenanceWindow, error)
 	EndMaintenanceWindow(ctx context.Context, id int64, endedAt time.Time, kind string) (store.MaintenanceWindow, error)
 	ActiveMaintenanceWindow(ctx context.Context) (store.MaintenanceWindow, bool, error)
 	RecentMaintenanceWindows(ctx context.Context, limit int) ([]store.MaintenanceWindow, error)
+	ClaimMaintenanceReminder(ctx context.Context, id int64, until time.Time) (bool, error)
 }
 
 // Option configures a Manager.
@@ -134,6 +153,12 @@ func WithTickInterval(d time.Duration) Option { return func(m *Manager) { m.tick
 // to DefaultEventTimeout.
 func WithEventTimeout(d time.Duration) Option { return func(m *Manager) { m.eventTimeout = d } }
 
+// WithResumeReminder sets how long before a window's Until the
+// EventReminder is due. Zero, the default, disables the reminder.
+func WithResumeReminder(before time.Duration) Option {
+	return func(m *Manager) { m.remindBefore = before }
+}
+
 // Manager owns the active maintenance window.
 type Manager struct {
 	store        Store
@@ -141,6 +166,7 @@ type Manager struct {
 	log          *slog.Logger
 	tick         time.Duration
 	eventTimeout time.Duration
+	remindBefore time.Duration
 
 	// mu serializes writes to the window and the enqueueing of their
 	// events, so the worker delivers events in the order the changes
@@ -230,9 +256,10 @@ func (m *Manager) Load(ctx context.Context) error {
 	return m.expireOverdueLocked(ctx, m.now())
 }
 
-// Run delivers events to subscribers on a single worker goroutine and
-// ends the active window once its Until passes, checking every tick
-// interval, until ctx is cancelled. The worker keeps delivering events
+// Run delivers events to subscribers on a single worker goroutine, ends
+// the active window once its Until passes and queues the resume
+// reminder once it is due, checking every tick interval, until ctx is
+// cancelled. The worker keeps delivering events
 // queued before the cancellation until the queue is empty or Shutdown
 // gives up.
 func (m *Manager) Run(ctx context.Context) {
@@ -248,11 +275,18 @@ func (m *Manager) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			m.mu.Lock()
-			err := m.expireOverdueLocked(ctx, m.now())
-			m.mu.Unlock()
+			now := m.now()
+			err := m.expireOverdueLocked(ctx, now)
 			if err != nil && ctx.Err() == nil {
 				m.log.Error("maintenance: expire window", "error", err)
 			}
+			if err == nil {
+				err = m.remindDueLocked(ctx, now)
+				if err != nil && ctx.Err() == nil {
+					m.log.Error("maintenance: resume reminder", "error", err)
+				}
+			}
+			m.mu.Unlock()
 		}
 	}
 }
@@ -426,7 +460,9 @@ func (m *Manager) Pause(ctx context.Context, d time.Duration, reason string, hol
 }
 
 // Extend moves the active window's Until d later, capped at
-// MaxDuration from now. id names the window the caller read; it returns
+// MaxDuration from now. When the new Until leaves no more than the
+// resume reminder lead time from now, the reminder for it is skipped.
+// id names the window the caller read; it returns
 // ErrNotPaused when no window is active, ErrWindowChanged when the
 // active window is another one, and ErrAtCap when the window already
 // ends at the cap.
@@ -455,7 +491,8 @@ func (m *Manager) Extend(ctx context.Context, id int64, d time.Duration) (Window
 	if !until.After(cur.Until) {
 		return Window{}, ErrAtCap
 	}
-	row, err := m.store.ExtendMaintenanceWindow(ctx, cur.ID, until)
+	skipReminder := m.remindBefore > 0 && !until.Add(-m.remindBefore).After(now)
+	row, err := m.store.ExtendMaintenanceWindow(ctx, cur.ID, until, skipReminder)
 	if errors.Is(err, store.ErrNoActiveMaintenance) {
 		m.cur.Store(nil)
 		return Window{}, ErrNotPaused
@@ -544,6 +581,48 @@ func (m *Manager) expireOverdueLocked(ctx context.Context, now time.Time) error 
 	}
 	m.log.Info("maintenance: pause expired", "id", w.ID, "until", w.Until)
 	m.enqueueLocked(Event{Kind: EventExpired, Window: w})
+	return nil
+}
+
+// remindDueLocked claims and queues the resume reminder for the active
+// window when it is due: now is in [Until-before, Until), the lead time
+// fits after StartedAt, and no reminder was sent or skipped for this
+// Until. The claim is written before the event is queued. Callers hold
+// m.mu.
+func (m *Manager) remindDueLocked(ctx context.Context, now time.Time) error {
+	if m.remindBefore <= 0 {
+		return nil
+	}
+	cur := m.cur.Load()
+	if cur == nil || !now.Before(cur.Until) {
+		return nil
+	}
+	due := cur.Until.Add(-m.remindBefore)
+	if now.Before(due) || !due.After(cur.StartedAt) {
+		return nil
+	}
+	if cur.RemindedUntil != nil && cur.RemindedUntil.Equal(cur.Until) {
+		return nil
+	}
+	claimed, err := m.store.ClaimMaintenanceReminder(ctx, cur.ID, cur.Until)
+	if err != nil {
+		return err
+	}
+	// Mark the cache either way: an unclaimed reminder was claimed
+	// before, or the row changed under the cache, and asking again every
+	// tick would not change that.
+	w := *cur
+	until := cur.Until
+	w.RemindedUntil = &until
+	m.cur.Store(&w)
+	if l := m.latest.Load(); l != nil && l.ID == w.ID {
+		m.latest.Store(&w)
+	}
+	if !claimed {
+		return nil
+	}
+	m.log.Info("maintenance: resume reminder due", "id", w.ID, "until", w.Until)
+	m.enqueueLocked(Event{Kind: EventReminder, Window: w})
 	return nil
 }
 
@@ -659,13 +738,14 @@ func validReason(reason string) (string, error) {
 
 func fromRow(r store.MaintenanceWindow) Window {
 	return Window{
-		ID:          r.ID,
-		StartedAt:   r.StartedAt,
-		Until:       r.Until,
-		EndedAt:     r.EndedAt,
-		EndKind:     EndKind(r.EndKind),
-		Reason:      r.Reason,
-		ExtendCount: r.ExtendCount,
-		HoldAM:      r.HoldAM,
+		ID:            r.ID,
+		StartedAt:     r.StartedAt,
+		Until:         r.Until,
+		EndedAt:       r.EndedAt,
+		EndKind:       EndKind(r.EndKind),
+		Reason:        r.Reason,
+		ExtendCount:   r.ExtendCount,
+		HoldAM:        r.HoldAM,
+		RemindedUntil: r.RemindedUntil,
 	}
 }

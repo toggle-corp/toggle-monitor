@@ -635,6 +635,18 @@ While the pause is active:
 **Extend.** Sets a new end time, capped at 72h from now. The AM hold
 setting stays as it was.
 
+**Resume reminder.** `admin.resumeReminder.before` (default 30m) before
+the end, a reminder replies in the pause announcement's thread with the
+end time, a link to `/admin` and the `resumeReminder.notify` mentions.
+Extend from there if the work is not done. Extending after the
+reminder arms a new one for the new end time; an extend that leaves
+less than `before` sends none, and so does a pause shorter than
+`before`. If the pod is down at the due time and back before the end,
+the reminder goes out late, once. The reminder is marked sent in
+`maintenance_windows.reminded_until` before it is posted, so a restart
+never sends it twice; a crash between the mark and the post, or a
+failed post, loses it (logged as `maintenance: subscriber failed`).
+
 **Resume.** Ends the pause now. Otherwise it ends at expiry. If the pod
 was down at expiry, the window closes at the next startup and is
 announced then. On either end, each monitor runs at its next normal
@@ -661,7 +673,11 @@ alerts that fired and resolved inside the window, and respects
 
 **Announcements.** Pause, extend, resume and expiry each post to Slack
 with the reason and end time, to `admin.announceChannels` or to every
-configured channel. The end announcement includes the AM flush counts
+configured channel. Titles use `admin.label` as the subject ("tc-talos
+monitoring paused"). The pause post is top level; extend replies in its
+thread, and resume or expiry reply in the thread and are also sent to
+the channel. The thread refs live in `maintenance_announcements`. A
+channel with no stored pause post gets top-level posts. The end announcement includes the AM flush counts
 when the hold was on. They go out just after the change is saved, not
 inside the admin request, so the page returns before Slack answers. A
 failed post is logged (`maintenance: subscriber failed`) and not
@@ -670,8 +686,9 @@ deadline; any left are logged (`maintenance: events not delivered`).
 
 **Where it shows:**
 
-- Every internal UI page shows a banner while paused: end time,
-  relative time, reason, and whether AM is held.
+- Every internal UI page shows a banner while paused, headed with
+  `admin.label` ("tc-talos monitoring paused"): end time, relative
+  time, reason, and whether AM is held.
 - The homepage shows the last pause (date, duration, reason) for 7 days
   after it ends.
 - `/status/{slug}` shows "Maintenance until <time>", which outranks

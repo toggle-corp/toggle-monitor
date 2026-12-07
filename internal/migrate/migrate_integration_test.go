@@ -30,7 +30,7 @@ func TestUp_appliesAllMigrations(t *testing.T) {
 	}
 	t.Cleanup(pool.Close)
 
-	for _, table := range []string{"monitors", "alert_events", "maintenance_windows"} {
+	for _, table := range []string{"monitors", "alert_events", "maintenance_windows", "maintenance_announcements"} {
 		var exists bool
 		row := pool.QueryRow(context.Background(),
 			`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=$1)`,

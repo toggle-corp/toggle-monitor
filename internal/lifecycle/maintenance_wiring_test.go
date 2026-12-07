@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -11,18 +12,21 @@ import (
 
 	"github.com/toggle-corp/toggle-monitor/internal/maintenance"
 	"github.com/toggle-corp/toggle-monitor/internal/slack"
+	"github.com/toggle-corp/toggle-monitor/internal/store"
 )
 
 // fakeAnnouncePoster records announcement posts per channel and fails
-// the channels listed in fail.
+// the channels listed in fail. Each post gets the ts "<channel>-<n>"
+// and the channel ID "C-<channel>".
 type fakeAnnouncePoster struct {
-	mu    sync.Mutex
-	posts map[string][]slack.ParentMessage
-	fail  map[string]bool
-	block bool // wait for ctx to end, as a dead Slack would
+	mu      sync.Mutex
+	posts   map[string][]slack.ParentMessage
+	threads map[string][]announceThread
+	fail    map[string]bool
+	block   bool // wait for ctx to end, as a dead Slack would
 }
 
-func (p *fakeAnnouncePoster) PostDigest(ctx context.Context, channel string, msg slack.ParentMessage) (string, string, error) {
+func (p *fakeAnnouncePoster) PostAnnouncement(ctx context.Context, channel string, msg slack.ParentMessage, thread announceThread) (string, string, error) {
 	if p.block {
 		<-ctx.Done()
 		return "", "", ctx.Err()
@@ -34,9 +38,60 @@ func (p *fakeAnnouncePoster) PostDigest(ctx context.Context, channel string, msg
 	}
 	if p.posts == nil {
 		p.posts = map[string][]slack.ParentMessage{}
+		p.threads = map[string][]announceThread{}
 	}
 	p.posts[channel] = append(p.posts[channel], msg)
-	return channel, "ts-1", nil
+	p.threads[channel] = append(p.threads[channel], thread)
+	return "C-" + channel, fmt.Sprintf("%s-%d", channel, len(p.posts[channel])), nil
+}
+
+func (p *fakeAnnouncePoster) thread(channel string, i int) announceThread {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.threads[channel][i]
+}
+
+// fakeThreads is an in-memory maintenance_announcements table.
+type fakeThreads struct {
+	mu      sync.Mutex
+	rows    []store.MaintenanceAnnouncement
+	readErr error
+}
+
+func (f *fakeThreads) RecordMaintenanceAnnouncement(_ context.Context, a store.MaintenanceAnnouncement) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rows = append(f.rows, a)
+	return nil
+}
+
+func (f *fakeThreads) MaintenanceAnnouncements(_ context.Context, windowID int64) ([]store.MaintenanceAnnouncement, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	var out []store.MaintenanceAnnouncement
+	for _, r := range f.rows {
+		if r.WindowID == windowID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// fakeActive is the reminder's view of the active window.
+type fakeActive struct {
+	w  maintenance.Window
+	ok bool
+}
+
+func (f fakeActive) Active() (maintenance.Window, bool) { return f.w, f.ok }
+
+// announcer builds the announcer under test over p, posting to
+// channels with a one-second timeout.
+func announcer(p announcePoster, channels ...string) maintenance.Subscriber {
+	return newMaintenanceAnnouncer(maintenanceAnnouncerOptions{Poster: p, Channels: channels, Timeout: time.Second})
 }
 
 func (p *fakeAnnouncePoster) text(t *testing.T, channel string, i int) string {
@@ -67,7 +122,7 @@ func maintWindow() maintenance.Window {
 
 func TestMaintenanceAnnouncer_postsEachEventOncePerChannel(t *testing.T) {
 	p := &fakeAnnouncePoster{}
-	announce := newMaintenanceAnnouncer(p, []string{"ops", "infra"}, time.Second)
+	announce := announcer(p, "ops", "infra")
 	ctx := context.Background()
 
 	w := maintWindow()
@@ -98,7 +153,7 @@ func TestMaintenanceAnnouncer_postsEachEventOncePerChannel(t *testing.T) {
 			want []string
 		}{
 			{0, []string{"Monitoring paused", "(4h)", "cluster upgrade", "Alertmanager notifications held"}},
-			{1, []string{"Pause extended"}},
+			{1, []string{"Monitoring pause extended"}},
 			{2, []string{"Monitoring resumed early", "paused for 1h 12m", "AM: 3 held alerts posted, 7 resolved during maintenance"}},
 		}
 		for _, c := range checks {
@@ -114,7 +169,7 @@ func TestMaintenanceAnnouncer_postsEachEventOncePerChannel(t *testing.T) {
 
 func TestMaintenanceAnnouncer_expiredUsesWindowEnd(t *testing.T) {
 	p := &fakeAnnouncePoster{}
-	announce := newMaintenanceAnnouncer(p, []string{"ops"}, time.Second)
+	announce := announcer(p, "ops")
 	w := maintWindow()
 	w.HoldAM = false
 	ended := w.Until
@@ -124,7 +179,7 @@ func TestMaintenanceAnnouncer_expiredUsesWindowEnd(t *testing.T) {
 		t.Fatalf("expired: %v", err)
 	}
 	got := p.text(t, "ops", 0)
-	for _, want := range []string{"Maintenance window ended, monitoring resumed", "paused for 4h", "cluster upgrade"} {
+	for _, want := range []string{"Monitoring resumed*  ·  maintenance window ended", "paused for 4h", "cluster upgrade"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %s", want, got)
 		}
@@ -133,7 +188,7 @@ func TestMaintenanceAnnouncer_expiredUsesWindowEnd(t *testing.T) {
 
 func TestMaintenanceAnnouncer_failureIsReportedAndOtherChannelsStillPost(t *testing.T) {
 	p := &fakeAnnouncePoster{fail: map[string]bool{"ops": true}}
-	announce := newMaintenanceAnnouncer(p, []string{"ops", "infra"}, time.Second)
+	announce := announcer(p, "ops", "infra")
 	_, err := announce(context.Background(), maintenance.Event{Kind: maintenance.EventStarted, Window: maintWindow()})
 	if err == nil || !strings.Contains(err.Error(), "ops") {
 		t.Fatalf("want an error naming ops, got %v", err)
@@ -145,7 +200,9 @@ func TestMaintenanceAnnouncer_failureIsReportedAndOtherChannelsStillPost(t *test
 
 func TestMaintenanceAnnouncer_deadSlackIsBoundedPerPost(t *testing.T) {
 	p := &fakeAnnouncePoster{block: true}
-	announce := newMaintenanceAnnouncer(p, []string{"ops", "infra"}, 20*time.Millisecond)
+	announce := newMaintenanceAnnouncer(maintenanceAnnouncerOptions{
+		Poster: p, Channels: []string{"ops", "infra"}, Timeout: 20 * time.Millisecond,
+	})
 	start := time.Now()
 	_, err := announce(context.Background(), maintenance.Event{Kind: maintenance.EventStarted, Window: maintWindow()})
 	if err == nil {

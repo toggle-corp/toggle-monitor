@@ -1331,7 +1331,7 @@ func (c *checker) validate(cfg *Config) {
 	// admin.* — see ADR-0020. announceChannels slugs must resolve to
 	// configured slack channels.
 	if cfg.Admin != nil {
-		c.validateAdmin(*cfg.Admin, seenSlackChannels)
+		c.validateAdmin(*cfg.Admin, seenSlackChannels, cfg.Slack.UserMapping)
 	}
 
 	// Monitor validation.

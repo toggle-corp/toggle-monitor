@@ -38,6 +38,7 @@ type fakeStore struct {
 	mu      sync.Mutex
 	rows    []store.MaintenanceWindow
 	failEnd error
+	claims  int // ClaimMaintenanceReminder calls
 }
 
 func (s *fakeStore) StartMaintenanceWindow(_ context.Context, startedAt, until time.Time, reason string, holdAM bool) (store.MaintenanceWindow, error) {
@@ -55,17 +56,40 @@ func (s *fakeStore) StartMaintenanceWindow(_ context.Context, startedAt, until t
 	return w, nil
 }
 
-func (s *fakeStore) ExtendMaintenanceWindow(_ context.Context, id int64, until time.Time) (store.MaintenanceWindow, error) {
+func (s *fakeStore) ExtendMaintenanceWindow(_ context.Context, id int64, until time.Time, skipReminder bool) (store.MaintenanceWindow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.rows {
 		if s.rows[i].ID == id && s.rows[i].EndedAt == nil {
 			s.rows[i].Until = until
 			s.rows[i].ExtendCount++
+			if skipReminder {
+				u := until
+				s.rows[i].RemindedUntil = &u
+			}
 			return s.rows[i], nil
 		}
 	}
 	return store.MaintenanceWindow{}, store.ErrNoActiveMaintenance
+}
+
+func (s *fakeStore) ClaimMaintenanceReminder(_ context.Context, id int64, until time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.claims++
+	for i := range s.rows {
+		r := &s.rows[i]
+		if r.ID != id || r.EndedAt != nil || !r.Until.Equal(until) {
+			continue
+		}
+		if r.RemindedUntil != nil && r.RemindedUntil.Equal(until) {
+			return false, nil
+		}
+		u := until
+		r.RemindedUntil = &u
+		return true, nil
+	}
+	return false, nil
 }
 
 func (s *fakeStore) EndMaintenanceWindow(_ context.Context, id int64, endedAt time.Time, kind string) (store.MaintenanceWindow, error) {

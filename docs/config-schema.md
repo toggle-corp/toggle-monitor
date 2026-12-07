@@ -282,6 +282,10 @@ admin:                                      # optional; omit to disable /admin
   usernameEnv: ADMIN_USERNAME               # env var holding the Basic Auth username
   passwordEnv: ADMIN_PASSWORD               # env var holding the Basic Auth password; SecretString-masked in logs
   announceChannels: [ops-alerts]            # optional; default: every slack.channels[] entry
+  label: tc-talos monitoring                # optional; default "Monitoring"
+  resumeReminder:                           # optional
+    before: 30m                             # default 30m; 0 disables the reminder
+    notify: [alice, ops-team]               # optional; userMapping slugs or raw <…> markup
 ```
 
 | Field | Type | Required | Constraint | Notes |
@@ -289,6 +293,26 @@ admin:                                      # optional; omit to disable /admin
 | `admin.usernameEnv` | string | — | env var name regex `^[A-Z][A-Z0-9_]*$` | Basic Auth username, compared in constant time. |
 | `admin.passwordEnv` | string | — | env var name regex `^[A-Z][A-Z0-9_]*$` | Basic Auth password, compared in constant time. Held as a `SecretString`. |
 | `admin.announceChannels` | list[string] | — | each entry resolves to a `slack.channels[].slug` | Channels that receive the pause, extend, resume and expiry announcements. Empty or omitted → every configured channel, each posted once. |
+| `admin.label` | string | — | trimmed, not blank when set, at most 60 characters, no control characters | Names what a pause stops. It is the subject of every announcement title ("tc-talos monitoring paused until …", "tc-talos monitoring resumed early") and of the UI banner. Default `Monitoring`. Escaped in Slack and HTML. |
+| `admin.resumeReminder.before` | duration | — | ≥ 0 | How long before a pause ends the resume reminder is posted. Default `30m`. `0` disables it. |
+| `admin.resumeReminder.notify` | list[string] | — | each entry a `slack.userMapping` slug or raw `<…>` markup, as a monitor's `notify` | Who the reminder mentions. Empty → no mentions. |
+
+**Threaded announcements.** The pause announcement is a top-level post
+in each announce channel. The extend announcement and the resume
+reminder reply in its thread. The resume and expiry announcements
+reply in the thread and are also sent to the channel. A channel whose
+pause post failed, or whose slug now points at another Slack channel,
+gets top-level posts instead.
+
+**Resume reminder.** Posted once at `until - before`, as a thread reply
+on the pause announcement: "⏰ <label> resumes in 30m (at <time>).
+Extend at <publicBaseURL>/admin. <mentions>". The link is left out when
+`publicBaseURL` is unset. No reminder is armed when `before` does not
+fit inside the pause as it stood when its end time was set (a 20-minute
+pause with the default 30m gets none). Extending after the reminder
+arms a new one for the new end time, unless the extend leaves no more
+than `before`. Resuming or expiry sends none. A pod that was down at the
+due time and starts before the end sends it late, once.
 
 **Enabled only when both env vars resolve.** If the block is absent, or
 either env var is unset or empty at startup, admin is disabled: `/admin`
@@ -299,6 +323,11 @@ disabled. An unset env var is not a startup error here, unlike
 **Validation errors** (refuse to start):
 - `usernameEnv` or `passwordEnv` fails the env var name regex.
 - An `announceChannels` entry that is not a `slack.channels[].slug`.
+- A `label` that is blank, longer than 60 characters, or has a control
+  character such as a newline.
+- A negative `resumeReminder.before`.
+- A `resumeReminder.notify` entry that is neither a `slack.userMapping`
+  slug nor raw `<…>` markup.
 
 Feed the two values from a Kubernetes Secret through the chart's
 `envFromSecrets` (see `deploy/helm/toggle-monitor/values.yaml`).

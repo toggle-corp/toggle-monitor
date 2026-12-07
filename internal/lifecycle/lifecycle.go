@@ -136,7 +136,10 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 	// Global maintenance pause (ADR-0020). Every pipeline stage below
 	// reads it through a narrow gate; its subscribers are registered and
 	// its state loaded once those stages exist.
-	maint := maintenance.New(repo, maintenance.WithLogger(log))
+	maint := maintenance.New(repo,
+		maintenance.WithLogger(log),
+		maintenance.WithResumeReminder(opts.Config.Admin.ResumeReminderBefore()),
+	)
 
 	// Resolve outbound proxies once at startup. Failures here are
 	// operator-actionable (unset env var, bad address) and warrant a
@@ -296,6 +299,7 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 	srv := web.New(repo, log)
 	srv.SetMetricsHandler(metrics.Handler())
 	srv.SetMaintenance(maint)
+	srv.SetMaintenanceLabel(opts.Config.Admin.EffectiveLabel())
 	adminCreds := opts.Config.Admin.Credentials()
 	srv.SetAdminCredentials(adminCreds)
 	if !adminCreds.Enabled() {
@@ -567,11 +571,20 @@ func RunServe(ctx context.Context, opts ServeOptions) error {
 		maint.Subscribe(amHandler.MaintenanceSubscriber())
 	}
 	maint.Subscribe(newMaintenanceGaugeSubscriber(metrics))
-	maint.Subscribe(newMaintenanceAnnouncer(
-		&digestPoster{client: slackClient, channels: channelLookup},
-		opts.Config.AdminAnnounceChannels(),
-		announceTimeout,
-	))
+	adminURL := ""
+	if opts.Config.PublicBaseURL != "" {
+		adminURL = strings.TrimRight(opts.Config.PublicBaseURL, "/") + "/admin"
+	}
+	maint.Subscribe(newMaintenanceAnnouncer(maintenanceAnnouncerOptions{
+		Poster:   &digestPoster{client: slackClient, channels: channelLookup},
+		Threads:  repo,
+		Gate:     maint,
+		Channels: opts.Config.AdminAnnounceChannels(),
+		Timeout:  announceTimeout,
+		Label:    opts.Config.Admin.EffectiveLabel(),
+		AdminURL: adminURL,
+		Mentions: slack.ResolveMentions(opts.Config.Admin.ResumeReminderNotify(), opts.Config.Slack.UserMapping),
+	}))
 	// Load before the scheduler or the HTTP server starts, so the first
 	// tick and the first page see the persisted pause. A window that
 	// expired while the process was down closes here, at its Until; its

@@ -54,6 +54,9 @@ func (f *fakeSlackRecorder) handler() http.Handler {
 		case "chat.postMessage":
 			f.postMessages = append(f.postMessages, body)
 			ts := fmt.Sprintf("17000000%02d.%06d", len(f.postMessages), f.nextTS.Add(1))
+			// The ts Slack returned, so tests can match a reply's
+			// thread_ts to its parent.
+			body["_ts"] = ts
 			channel, _ := body["channel"].(string)
 			w.WriteHeader(200)
 			_, _ = w.Write([]byte(`{"ok": true, "ts": "` + ts + `", "channel": "` + channel + `"}`))

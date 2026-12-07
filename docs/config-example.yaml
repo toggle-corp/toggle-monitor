@@ -266,6 +266,10 @@ selfHealth:
 #   usernameEnv: ADMIN_USERNAME                     # env var holding the username
 #   passwordEnv: ADMIN_PASSWORD                     # env var holding the password
 #   announceChannels: [ops-alerts]                  # optional; default: every slack.channels[] entry
+#   label: tc-talos monitoring                      # optional; title subject, default "Monitoring"
+#   resumeReminder:                                 # optional; thread reply before a pause ends
+#     before: 30m                                   # default 30m; 0 disables
+#     notify: [alice]                               # optional; userMapping slugs or raw <…> markup
 
 # ── Anchor host (ignored by validator) ────────────────────────────────────────
 x-monitor-defaults: &staticDefaults

@@ -48,6 +48,13 @@ type maintMonitor struct {
 // several times the pendingWait, as the outage rig requires.
 func (s *outageSim) maintConfig(t *testing.T, mons []maintMonitor, withAM bool) config.Config {
 	t.Helper()
+	return s.maintConfigWith(t, mons, withAM, "")
+}
+
+// maintConfigWith is maintConfig with extra admin keys, indented two
+// spaces, and a userMapping of reminder-user (U0REMIND01).
+func (s *outageSim) maintConfigWith(t *testing.T, mons []maintMonitor, withAM bool, adminExtra string) config.Config {
+	t.Helper()
 	var b strings.Builder
 	for _, m := range mons {
 		fmt.Fprintf(&b, `
@@ -109,15 +116,18 @@ slack:
     burstThreshold: 5
     groupInterval: 3s
     repeatInterval: 1h
+  userMapping:
+    reminder-user: U0REMIND01
 admin:
   usernameEnv: TOGGLE_ADMIN_USERNAME
   passwordEnv: TOGGLE_ADMIN_PASSWORD
   announceChannels: [maint-announce]
 %s
+%s
 monitors:%s
 `,
 		s.dbCfg.Host, s.dbCfg.Port, s.dbCfg.User, s.dbCfg.Name, s.dbCfg.SSLMode,
-		maintOpsChannel, maintLateChannel, maintAnnounceChannel, am, b.String(),
+		maintOpsChannel, maintLateChannel, maintAnnounceChannel, adminExtra, am, b.String(),
 	)
 	cfg, err := config.Load([]byte(raw))
 	if err != nil {
@@ -144,10 +154,13 @@ func (s *outageSim) repo(t *testing.T) *store.Repo {
 
 // slackMsg is one chat.postMessage or chat.update the fake Slack saw.
 type slackMsg struct {
-	update  bool
-	channel string
-	thread  bool
-	text    string
+	update    bool
+	channel   string
+	thread    bool
+	text      string
+	ts        string // the ts the fake returned for a post
+	threadTS  string
+	broadcast bool
 }
 
 // messages returns every post and edit in arrival order within each
@@ -159,7 +172,9 @@ func (s *outageSim) messages() []slackMsg {
 	for i, batch := range [][]map[string]any{s.slack.postMessages, s.slack.updateMessages} {
 		for _, p := range batch {
 			ch, _ := p["channel"].(string)
-			_, threaded := p["thread_ts"]
+			threadTS, threaded := p["thread_ts"].(string)
+			ts, _ := p["_ts"].(string)
+			broadcast, _ := p["reply_broadcast"].(bool)
 			text := flatten(p["blocks"])
 			if atts, ok := p["attachments"].([]any); ok {
 				for _, a := range atts {
@@ -168,7 +183,10 @@ func (s *outageSim) messages() []slackMsg {
 					}
 				}
 			}
-			out = append(out, slackMsg{update: i == 1, channel: ch, thread: threaded, text: text})
+			out = append(out, slackMsg{
+				update: i == 1, channel: ch, thread: threaded, text: text,
+				ts: ts, threadTS: threadTS, broadcast: broadcast,
+			})
 		}
 	}
 	return out
@@ -580,7 +598,7 @@ func TestMaintenance_restartWithOverdueWindow_closesAsExpiredAndAnnounces(t *tes
 	// announces it once it starts.
 	waitFor(t, 10*time.Second, "expiry announcement", func() bool { return len(sim.announcements()) == 1 })
 	a := sim.announcements()[0]
-	for _, want := range []string{"Maintenance window ended, monitoring resumed", "paused for 2h", "node pool rotation"} {
+	for _, want := range []string{"Monitoring resumed", "maintenance window ended", "paused for 2h", "node pool rotation"} {
 		if !strings.Contains(a, want) {
 			t.Errorf("announcement %q: missing %q", a, want)
 		}
@@ -645,5 +663,72 @@ func TestMaintenance_adminPause_stopsProbes(t *testing.T) {
 	}
 	if a := sim.announcements(); len(a) != 1 {
 		t.Errorf("announcements: got %q, want the one pause message", a)
+	}
+}
+
+// TestMaintenance_resumeReminder_threadsOnThePausedMessage pauses
+// through /admin with a reminder lead time that leaves a few seconds
+// of the window before it is due. The reminder replies in the "paused"
+// message's thread, mentions the configured user and links /admin, and
+// is not sent to the channel; it goes out once. Resuming early replies
+// in the same thread and is also sent to the channel. Every title uses
+// the configured label.
+func TestMaintenance_resumeReminder_threadsOnThePausedMessage(t *testing.T) {
+	sim := newOutageSim(t)
+	cfg := sim.maintConfigWith(t, []maintMonitor{
+		{slug: "int-1", url: "http://127.0.0.1:" + sim.internalPort + "/", channel: "ops-alerts"},
+	}, false, `  label: tc-talos monitoring
+  resumeReminder:
+    before: 59m57s
+    notify: [reminder-user]`)
+	stop := sim.run(t, cfg)
+	defer stop()
+	admin := newAdminClient(sim.addr)
+
+	announce := func() []slackMsg {
+		var out []slackMsg
+		for _, m := range sim.messages() {
+			if m.channel == maintAnnounceChannel && !m.update {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
+	admin.pause(t, "1", "cluster upgrade", false)
+	waitFor(t, 5*time.Second, "pause announcement", func() bool { return len(announce()) == 1 })
+	parent := announce()[0]
+	if parent.thread || !strings.Contains(parent.text, "tc-talos monitoring paused") || parent.ts == "" {
+		sim.dumpMessages(t, "after pause")
+		t.Fatalf("pause announcement: %+v", parent)
+	}
+
+	// Due 3s after the start; the manager checks every 5s.
+	waitFor(t, 15*time.Second, "resume reminder", func() bool { return len(announce()) == 2 })
+	reminder := announce()[1]
+	if !reminder.thread || reminder.threadTS != parent.ts || reminder.broadcast {
+		sim.dumpMessages(t, "after reminder")
+		t.Fatalf("reminder: want a plain reply in the paused thread, got %+v", reminder)
+	}
+	for _, want := range []string{"tc-talos monitoring resumes in", "<@U0REMIND01>", "https://monitor.example.test/admin"} {
+		if !strings.Contains(reminder.text, want) {
+			t.Errorf("reminder %q: missing %q", reminder.text, want)
+		}
+	}
+
+	// Two more manager ticks: still one reminder.
+	time.Sleep(11 * time.Second)
+	if n := len(announce()); n != 2 {
+		sim.dumpMessages(t, "after waiting")
+		t.Fatalf("announcement channel: got %d posts, want the pause and one reminder", n)
+	}
+
+	admin.resume(t)
+	waitFor(t, 5*time.Second, "resume announcement", func() bool { return len(announce()) == 3 })
+	resumed := announce()[2]
+	if !resumed.thread || resumed.threadTS != parent.ts || !resumed.broadcast ||
+		!strings.Contains(resumed.text, "tc-talos monitoring resumed early") {
+		sim.dumpMessages(t, "after resume")
+		t.Fatalf("resume: want a broadcast reply in the paused thread, got %+v", resumed)
 	}
 }

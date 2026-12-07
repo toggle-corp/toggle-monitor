@@ -72,6 +72,9 @@ type Server struct {
 	// maint is the global maintenance pause; nil hides every trace of
 	// it and disables /admin.
 	maint MaintenanceManager
+	// maintLabel names what a pause stops in the banner; empty means
+	// the default.
+	maintLabel string
 	// admin holds the /admin Basic Auth digests; zero disables /admin.
 	admin adminAuth
 	// csrfKey signs /admin form tokens; random per process.

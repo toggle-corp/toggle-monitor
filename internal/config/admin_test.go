@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/toggle-corp/toggle-monitor/internal/config"
 )
@@ -148,5 +149,112 @@ func TestAdminCredentials_passwordMaskedWhenPrinted(t *testing.T) {
 	a := &config.Admin{UsernameEnv: "TM_TEST_ADMIN_USERNAME", PasswordEnv: "TM_TEST_ADMIN_PASSWORD"}
 	if got := a.Credentials().Password.String(); strings.Contains(got, "horse") {
 		t.Errorf("password leaked through String(): %q", got)
+	}
+}
+
+// adminConfigWithMapping is adminConfig with a userMapping of alice
+// (user) and ops-team (subteam).
+func adminConfigWithMapping(block string) string {
+	return strings.Replace(adminConfig(block), "monitors:\n", `  userMapping:
+    alice: U01ABCDEF12
+    ops-team: S02GHIJKL34
+monitors:
+`, 1)
+}
+
+func TestLoad_admin_labelAndReminderDefaults(t *testing.T) {
+	cfg, err := config.Load([]byte(adminConfig(`
+admin:
+  usernameEnv: ADMIN_USERNAME
+  passwordEnv: ADMIN_PASSWORD
+`)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := cfg.Admin.EffectiveLabel(); got != config.DefaultAdminLabel {
+		t.Errorf("EffectiveLabel: got %q", got)
+	}
+	if got := cfg.Admin.ResumeReminderBefore(); got != config.DefaultResumeReminderBefore {
+		t.Errorf("ResumeReminderBefore: got %s", got)
+	}
+	if got := cfg.Admin.ResumeReminderNotify(); got != nil {
+		t.Errorf("ResumeReminderNotify: got %v", got)
+	}
+	var nilAdmin *config.Admin
+	if nilAdmin.EffectiveLabel() != config.DefaultAdminLabel || nilAdmin.ResumeReminderBefore() != config.DefaultResumeReminderBefore {
+		t.Error("nil Admin must yield the defaults")
+	}
+}
+
+func TestLoad_admin_labelAndReminderSet(t *testing.T) {
+	cfg, err := config.Load([]byte(adminConfigWithMapping(`
+admin:
+  usernameEnv: ADMIN_USERNAME
+  passwordEnv: ADMIN_PASSWORD
+  label: "  tc-talos monitoring "
+  resumeReminder:
+    before: 45m
+    notify: [alice, ops-team, "<!here>"]
+`)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := cfg.Admin.EffectiveLabel(); got != "tc-talos monitoring" {
+		t.Errorf("EffectiveLabel: got %q, want it trimmed", got)
+	}
+	if got := cfg.Admin.ResumeReminderBefore(); got != 45*time.Minute {
+		t.Errorf("ResumeReminderBefore: got %s", got)
+	}
+	if got := cfg.Admin.ResumeReminderNotify(); !reflect.DeepEqual(got, []string{"alice", "ops-team", "<!here>"}) {
+		t.Errorf("ResumeReminderNotify: got %v", got)
+	}
+}
+
+func TestLoad_admin_reminderZeroDisables(t *testing.T) {
+	cfg, err := config.Load([]byte(adminConfig(`
+admin:
+  usernameEnv: ADMIN_USERNAME
+  passwordEnv: ADMIN_PASSWORD
+  resumeReminder:
+    before: 0s
+`)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := cfg.Admin.ResumeReminderBefore(); got != 0 {
+		t.Errorf("ResumeReminderBefore: got %s, want 0", got)
+	}
+}
+
+func TestLoad_admin_rejectsBadLabelAndReminder(t *testing.T) {
+	cases := map[string]struct {
+		block, want string
+	}{
+		"blank label":          {"  label: \"   \"\n", "admin.label"},
+		"label too long":       {"  label: " + strings.Repeat("x", config.MaxAdminLabelLength+1) + "\n", "at most 60"},
+		"label with a newline": {"  label: \"tc-talos\\nmonitoring\"\n", "control characters"},
+		"negative before":      {"  resumeReminder:\n    before: -5m\n", "admin.resumeReminder.before"},
+		"unknown notify slug":  {"  resumeReminder:\n    notify: [bob]\n", "admin.resumeReminder.notify"},
+		"unknown reminder key": {"  resumeReminder:\n    after: 5m\n", `unknown key "after"`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := config.Load([]byte(adminConfigWithMapping(
+				"\nadmin:\n  usernameEnv: ADMIN_USERNAME\n  passwordEnv: ADMIN_PASSWORD\n" + tc.block)))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want an error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestLoad_admin_labelAtMaxLengthPasses(t *testing.T) {
+	label := strings.Repeat("é", config.MaxAdminLabelLength)
+	cfg, err := config.Load([]byte(adminConfig("\nadmin:\n  usernameEnv: ADMIN_USERNAME\n  passwordEnv: ADMIN_PASSWORD\n  label: " + label + "\n")))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Admin.EffectiveLabel() != label {
+		t.Errorf("EffectiveLabel: got %q", cfg.Admin.EffectiveLabel())
 	}
 }

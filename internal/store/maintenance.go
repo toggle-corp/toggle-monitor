@@ -37,10 +37,13 @@ type MaintenanceWindow struct {
 	Reason      string
 	ExtendCount int
 	HoldAM      bool
+	// RemindedUntil is the Until value the resume reminder was sent, or
+	// skipped, for. Nil when no reminder was claimed.
+	RemindedUntil *time.Time
 }
 
 const maintenanceWindowColumns = `
-	id, started_at, until, ended_at, end_kind, reason, extend_count, hold_am`
+	id, started_at, until, ended_at, end_kind, reason, extend_count, hold_am, reminded_until`
 
 // StartMaintenanceWindow inserts a new active window. It returns
 // ErrMaintenanceActive when one is already active.
@@ -62,16 +65,19 @@ func (r *Repo) StartMaintenanceWindow(ctx context.Context, startedAt, until time
 }
 
 // ExtendMaintenanceWindow sets a new end time on the active window id
-// and increments its extend_count. It returns ErrNoActiveMaintenance
-// when the window has already ended or does not exist.
-func (r *Repo) ExtendMaintenanceWindow(ctx context.Context, id int64, until time.Time) (MaintenanceWindow, error) {
+// and increments its extend_count. skipReminder also sets
+// reminded_until to the new end time in the same write, so no resume
+// reminder is due for it. It returns ErrNoActiveMaintenance when the
+// window has already ended or does not exist.
+func (r *Repo) ExtendMaintenanceWindow(ctx context.Context, id int64, until time.Time, skipReminder bool) (MaintenanceWindow, error) {
 	row := r.pool.QueryRow(ctx, `
 		UPDATE maintenance_windows
-		SET until        = $2,
-		    extend_count = extend_count + 1
+		SET until          = $2,
+		    extend_count   = extend_count + 1,
+		    reminded_until = CASE WHEN $3 THEN $2 ELSE reminded_until END
 		WHERE id = $1 AND ended_at IS NULL
 		RETURNING `+maintenanceWindowColumns,
-		id, until)
+		id, until, skipReminder)
 	w, err := scanMaintenanceWindow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return MaintenanceWindow{}, ErrNoActiveMaintenance
@@ -102,6 +108,74 @@ func (r *Repo) EndMaintenanceWindow(ctx context.Context, id int64, endedAt time.
 		return MaintenanceWindow{}, fmt.Errorf("end maintenance window: %w", err)
 	}
 	return w, nil
+}
+
+// ClaimMaintenanceReminder sets reminded_until to until on the active
+// window id when its end time is still until and no reminder was
+// claimed for that end time. It reports whether this call claimed it;
+// false means the window ended, its end time moved, or the reminder was
+// already claimed.
+func (r *Repo) ClaimMaintenanceReminder(ctx context.Context, id int64, until time.Time) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE maintenance_windows
+		SET reminded_until = $2
+		WHERE id = $1
+		  AND ended_at IS NULL
+		  AND until = $2
+		  AND reminded_until IS DISTINCT FROM $2`,
+		id, until)
+	if err != nil {
+		return false, fmt.Errorf("claim maintenance reminder: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// MaintenanceAnnouncement is one row of maintenance_announcements: the
+// Slack message of a channel's "paused" announcement for a window.
+type MaintenanceAnnouncement struct {
+	WindowID       int64
+	ChannelSlug    string
+	SlackChannelID string
+	TS             string
+}
+
+// RecordMaintenanceAnnouncement stores the "paused" announcement a
+// channel slug received for a window, replacing an earlier one for the
+// same pair.
+func (r *Repo) RecordMaintenanceAnnouncement(ctx context.Context, a MaintenanceAnnouncement) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO maintenance_announcements (window_id, channel_slug, slack_channel_id, ts)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (window_id, channel_slug)
+		DO UPDATE SET slack_channel_id = EXCLUDED.slack_channel_id, ts = EXCLUDED.ts`,
+		a.WindowID, a.ChannelSlug, a.SlackChannelID, a.TS)
+	if err != nil {
+		return fmt.Errorf("record maintenance announcement: %w", err)
+	}
+	return nil
+}
+
+// MaintenanceAnnouncements returns the "paused" announcements stored
+// for a window, ordered by channel slug.
+func (r *Repo) MaintenanceAnnouncements(ctx context.Context, windowID int64) ([]MaintenanceAnnouncement, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT window_id, channel_slug, slack_channel_id, ts
+		FROM maintenance_announcements
+		WHERE window_id = $1
+		ORDER BY channel_slug`, windowID)
+	if err != nil {
+		return nil, fmt.Errorf("list maintenance announcements: %w", err)
+	}
+	defer rows.Close()
+	var out []MaintenanceAnnouncement
+	for rows.Next() {
+		var a MaintenanceAnnouncement
+		if err := rows.Scan(&a.WindowID, &a.ChannelSlug, &a.SlackChannelID, &a.TS); err != nil {
+			return nil, fmt.Errorf("scan maintenance announcement: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 // ActiveMaintenanceWindow returns the window with ended_at IS NULL and
@@ -150,7 +224,7 @@ func scanMaintenanceWindow(row rowScanner) (MaintenanceWindow, error) {
 	var w MaintenanceWindow
 	var endKind *string
 	if err := row.Scan(&w.ID, &w.StartedAt, &w.Until, &w.EndedAt, &endKind,
-		&w.Reason, &w.ExtendCount, &w.HoldAM); err != nil {
+		&w.Reason, &w.ExtendCount, &w.HoldAM, &w.RemindedUntil); err != nil {
 		return MaintenanceWindow{}, err
 	}
 	if endKind != nil {

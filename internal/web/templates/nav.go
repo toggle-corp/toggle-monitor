@@ -26,9 +26,25 @@ type NavMeta struct {
 // MaintenanceNotice is what the maintenance banner shows while a pause
 // is active (ADR-0020).
 type MaintenanceNotice struct {
+	// Label names what is paused ("tc-talos monitoring"). Empty means
+	// DefaultMaintenanceLabel.
+	Label  string
 	Until  time.Time
 	Reason string
 	HoldAM bool
+}
+
+// DefaultMaintenanceLabel is the banner's subject when no label is
+// configured.
+const DefaultMaintenanceLabel = "Monitoring"
+
+// DisplayLabel returns the trimmed label, or DefaultMaintenanceLabel
+// when it is blank.
+func (m MaintenanceNotice) DisplayLabel() string {
+	if l := strings.TrimSpace(m.Label); l != "" {
+		return l
+	}
+	return DefaultMaintenanceLabel
 }
 
 // NavSection maps a request path onto the nav link that owns it, so

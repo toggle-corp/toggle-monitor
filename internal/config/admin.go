@@ -2,9 +2,24 @@ package config
 
 import (
 	"os"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/toggle-corp/toggle-monitor/internal/secret"
 )
+
+// DefaultAdminLabel names what a maintenance pause stops when
+// admin.label is unset.
+const DefaultAdminLabel = "Monitoring"
+
+// MaxAdminLabelLength caps admin.label, in characters after trimming.
+const MaxAdminLabelLength = 60
+
+// DefaultResumeReminderBefore is admin.resumeReminder.before when
+// unset.
+const DefaultResumeReminderBefore = 30 * time.Minute
 
 // Admin is the optional top-level block that configures the
 // authenticated /admin page and its maintenance pause (ADR-0020).
@@ -18,6 +33,54 @@ type Admin struct {
 	// pause, extend, resume and expiry announcements. Empty means
 	// every configured channel.
 	AnnounceChannels []string `yaml:"announceChannels,omitempty"`
+	// Label names what a pause stops, as the subject of every
+	// announcement title and of the UI banner ("tc-talos monitoring
+	// paused"). Empty means DefaultAdminLabel.
+	Label string `yaml:"label,omitempty"`
+	// ResumeReminder configures the thread reply posted before a pause
+	// ends. Absent means the defaults.
+	ResumeReminder *ResumeReminder `yaml:"resumeReminder,omitempty"`
+}
+
+// ResumeReminder configures the resume reminder (ADR-0020).
+type ResumeReminder struct {
+	// Before is how long before the pause ends the reminder is posted.
+	// Unset means DefaultResumeReminderBefore; 0 disables the reminder.
+	Before *Duration `yaml:"before,omitempty"`
+	// Notify lists who the reminder mentions: userMapping slugs or raw
+	// Slack markup, as a monitor's notify.
+	Notify []string `yaml:"notify,omitempty"`
+}
+
+// EffectiveLabel returns the trimmed admin.label, or DefaultAdminLabel
+// when it is unset or the block is absent.
+func (a *Admin) EffectiveLabel() string {
+	if a == nil {
+		return DefaultAdminLabel
+	}
+	if l := strings.TrimSpace(a.Label); l != "" {
+		return l
+	}
+	return DefaultAdminLabel
+}
+
+// ResumeReminderBefore returns the reminder lead time: the configured
+// before, or DefaultResumeReminderBefore when unset. 0 means no
+// reminder.
+func (a *Admin) ResumeReminderBefore() time.Duration {
+	if a == nil || a.ResumeReminder == nil || a.ResumeReminder.Before == nil {
+		return DefaultResumeReminderBefore
+	}
+	return a.ResumeReminder.Before.AsDuration()
+}
+
+// ResumeReminderNotify returns the notify entries the reminder
+// mentions, nil when none are configured.
+func (a *Admin) ResumeReminderNotify() []string {
+	if a == nil || a.ResumeReminder == nil {
+		return nil
+	}
+	return append([]string(nil), a.ResumeReminder.Notify...)
 }
 
 // AdminCredentials is the resolved Basic Auth pair for /admin.
@@ -64,9 +127,13 @@ func (c Config) AdminAnnounceChannels() []string {
 }
 
 // validateAdmin checks the admin block: both env var names are
-// required and match the env var regex, and every announceChannels
-// entry names a configured Slack channel exactly once.
-func (c *checker) validateAdmin(a Admin, channels map[string]struct{}) {
+// required and match the env var regex, every announceChannels entry
+// names a configured Slack channel exactly once, a set label is not
+// blank, at most MaxAdminLabelLength characters and free of control
+// characters, resumeReminder.before is not negative, and every
+// resumeReminder.notify entry is a userMapping slug or raw Slack
+// markup.
+func (c *checker) validateAdmin(a Admin, channels map[string]struct{}, userMapping map[string]string) {
 	base := []any{"admin"}
 	for _, f := range []struct {
 		key, val string
@@ -93,5 +160,29 @@ func (c *checker) validateAdmin(a Admin, channels map[string]struct{}) {
 			c.errf(path, "duplicate channel slug %q", s)
 		}
 		seen[s] = struct{}{}
+	}
+	if a.Label != "" {
+		path := append(append([]any{}, base...), "label")
+		label := strings.TrimSpace(a.Label)
+		switch {
+		case label == "":
+			c.errf(path, "must not be blank; omit it for the default %q", DefaultAdminLabel)
+		case utf8.RuneCountInString(label) > MaxAdminLabelLength:
+			c.errf(path, "must be at most %d characters", MaxAdminLabelLength)
+		case strings.IndexFunc(label, unicode.IsControl) >= 0:
+			c.errf(path, "must not contain control characters such as newlines")
+		}
+	}
+	if r := a.ResumeReminder; r != nil {
+		rbase := append(append([]any{}, base...), "resumeReminder")
+		if r.Before != nil && r.Before.AsDuration() < 0 {
+			c.errf(append(append([]any{}, rbase...), "before"), "must not be negative; 0 disables the reminder")
+		}
+		for i, n := range r.Notify {
+			if !c.isValidNotifyEntry(userMapping, n) {
+				c.errf(append(append([]any{}, rbase...), "notify", i),
+					"%q must be a userMapping slug or raw Slack markup wrapped in <…>", n)
+			}
+		}
 	}
 }
