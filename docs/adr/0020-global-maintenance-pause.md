@@ -120,16 +120,16 @@ While held, alerts are stored as usual and nothing goes to Slack:
 - A resolve of an alert posted before the pause marks the row resolved
   and sets `resolve_held_at`. A late resolve with no open row is dropped.
 
-When the pause ends, a flush runs through the normal per-channel rate
-limiter:
+When the pause ends, a flush runs:
 
-- Held alerts still firing are posted, with a note giving the time they
-  fired during maintenance.
-- Held resolves get their parent edit and thread reply.
+- Held alerts still firing are posted through the normal per-channel
+  rate limiter, with a note giving the time they fired during
+  maintenance. Those over the rate limit get the existing throttle
+  notice and stay stored.
+- Held resolves get their parent edit and thread reply. They skip the
+  rate limiter, like a live resolve with a parent (see ADR-0005).
 - Alerts that fired and resolved inside the window are not posted. They
   stay in `/alerts`.
-- Alerts over the rate limit get the existing throttle notice and stay
-  stored.
 
 The end-of-pause announcement reports how many held alerts were posted
 and how many resolved during the window.

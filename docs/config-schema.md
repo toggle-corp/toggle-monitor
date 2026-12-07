@@ -1008,7 +1008,7 @@ The receiver's pipeline is deliberately thin — it persists per-fingerprint, po
 | `alertmanager.endpoint.path` | string | — | `^/webhooks/[a-z0-9_-]+$`; default `/webhooks/alertmanager` | Single-segment suffix; the `/webhooks/` prefix is hardcoded. |
 | `alertmanager.endpoint.tokenEnv` | string | ✓ | env var name regex `^[A-Z][A-Z0-9_]*$`; env var must be set and non-empty at startup | Bearer token compared in constant time against the `Authorization` header. |
 | `alertmanager.retentionDays` | int | — | `>= 0`; default `180` | Daily sweeper purges incidents whose `ended_at` is older than the window. `0` keeps everything. Active incidents are never purged. |
-| `alertmanager.rateLimit.perChannel` | int | — | `>= 0`; default `10` | Per-channel sliding-window flood detector. `0` disables the detector entirely. |
+| `alertmanager.rateLimit.perChannel` | int | — | `>= 0`; default `10` | Per-channel sliding-window flood detector. `0` disables the detector entirely. Counts firing parents and standalone late-resolve banners; a resolve that edits an existing parent skips it. |
 | `alertmanager.rateLimit.window` | duration | — | `> 0` when `perChannel > 0`; default `30m` | Sliding-window size for the detector. |
 | `alertmanager.rateLimit.noticeEvery` | duration | — | `> 0` when `perChannel > 0`; default `1d` | Minimum gap between flood-notice messages on the same channel. |
 | `alertmanager.match` | list | ✓ (when block present) | non-empty; first top-level rule must have empty (`{}` or omitted) `when:` and set `config.slack` (or a `slackFrom` with a `default:`) | The cascading rule tree. Mirrors `kube.match` grammar — see [ADR-0002](./adr/0002-kube-match-tree-cascade.md) for the merge / `!override` / `final` / `ignore` semantics. |

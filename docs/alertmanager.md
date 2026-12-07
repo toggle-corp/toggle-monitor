@@ -293,7 +293,11 @@ have hit.
   before it ever reaches the webhook. Alerts that resolve
   `critical: true` bypass the limiter (see
   [Critical alerts](#critical-alerts)), so keep that directive to a
-  few low-volume alerts.
+  few low-volume alerts. The limiter counts firing parents and
+  standalone late-resolve banners. A resolve that edits an existing
+  parent and replies in its thread skips the limiter and spends no
+  budget: AM does not resend a resolve, so a dropped edit would leave
+  the parent FIRING for good.
 
 - **Null-route `Watchdog`.** kube-prometheus-stack ships a
   `Watchdog` alert that fires every 30s as a keep-alive ("if you see
@@ -453,16 +457,16 @@ to Slack:
   delivery posts the late-resolve banner; during a hold there is no
   parent to edit and the banner would be noise.
 
-When the pause ends (resume or expiry), a flush runs through the normal
-per-channel rate limiter:
+When the pause ends (resume or expiry), a flush runs:
 
-- Held alerts still firing are posted, with a note giving the time they
-  fired during maintenance.
-- Held resolves get their parent edit and thread reply.
+- Held alerts still firing are posted through the normal per-channel
+  rate limiter, with a note giving the time they fired during
+  maintenance. Those over `rateLimit.perChannel` get the usual throttle
+  notice and stay stored.
+- Held resolves get their parent edit and thread reply. They skip the
+  rate limiter, like a live resolve with a parent.
 - Alerts that fired and resolved inside the window are not posted. They
   stay in `/alerts`.
-- Alerts over `rateLimit.perChannel` get the usual throttle notice and
-  stay stored.
 
 The end-of-pause announcement reports how many held alerts were posted
 and how many resolved during the window, for example `AM: 3 held alerts

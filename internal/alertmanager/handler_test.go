@@ -618,6 +618,101 @@ func TestHandler_rateLimitDrop_postsThrottleWarning(t *testing.T) {
 	}
 }
 
+func TestHandler_resolveWithParent_bypassesExhaustedRateLimit(t *testing.T) {
+	cfg := defaultAMConfig()
+	cfg.RateLimit = config.AlertmanagerRateLimit{
+		PerChannel:  2,
+		Window:      config.Duration(time.Hour),
+		NoticeEvery: config.Duration(24 * time.Hour),
+	}
+	h := newHandler(t, cfg)
+
+	h.post(t, firingWebhook("fp-a"))
+	h.post(t, resolvedWebhook("fp-a")) // spends no budget
+	h.post(t, firingWebhook("fp-b"))   // second and last parent the budget allows
+	h.post(t, firingWebhook("fp-c"))   // dropped, throttle notice
+	h.post(t, resolvedWebhook("fp-b")) // limiter exhausted, edit still lands
+
+	if n := len(h.slack.reqsOf("chat.update")); n != 2 {
+		t.Errorf("chat.update: got %d, want 2 (both resolves)", n)
+	}
+	var parents, replies, notices int
+	for _, p := range h.slack.reqsOf("chat.postMessage") {
+		switch {
+		case strings.Contains(blocksJSON(t, p), "throttle engaged"):
+			notices++
+		case p.Body["thread_ts"] != nil && p.Body["thread_ts"] != "":
+			replies++
+		default:
+			parents++
+		}
+	}
+	if parents != 2 || replies != 2 || notices != 1 {
+		t.Errorf("got %d parents, %d replies, %d notices; want 2, 2, 1", parents, replies, notices)
+	}
+	for _, fp := range []string{"fp-a", "fp-b"} {
+		if inc := h.incident(t, fp); !inc.EndedAt.Valid {
+			t.Errorf("%s: row should be resolved", fp)
+		}
+	}
+	h.observer.mu.Lock()
+	drops := len(h.observer.drops)
+	h.observer.mu.Unlock()
+	if drops != 1 {
+		t.Errorf("rate-limit drops: got %d, want 1 (fp-c only)", drops)
+	}
+}
+
+func TestHandler_standaloneResolve_rateLimitedWhenExhausted(t *testing.T) {
+	cfg := defaultAMConfig()
+	cfg.RateLimit = config.AlertmanagerRateLimit{
+		PerChannel:  1,
+		Window:      config.Duration(time.Hour),
+		NoticeEvery: config.Duration(24 * time.Hour),
+	}
+	h := newHandler(t, cfg)
+	// An open row whose parent post never landed.
+	if _, _, err := h.repo.InsertOpenAMIncident(context.Background(), store.AMIncidentInsert{
+		Fingerprint: "fp-orphan",
+		Alertname:   "HighCPU",
+		Labels:      map[string]string{"alertname": "HighCPU", "severity": "critical"},
+		StartedAt:   time.Now(),
+		ChannelSlug: "ops-critical",
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	h.post(t, firingWebhook("fp-x"))        // spends the budget
+	h.post(t, resolvedWebhook("fp-late"))   // late resolve, dropped
+	h.post(t, resolvedWebhook("fp-orphan")) // no parent, banner dropped
+
+	posts := h.slack.reqsOf("chat.postMessage")
+	// fp-x parent + throttle notice
+	if len(posts) != 2 {
+		t.Fatalf("chat.postMessage: got %d, want 2", len(posts))
+	}
+	if b := blocksJSON(t, posts[1]); !strings.Contains(b, "throttle engaged") {
+		t.Errorf("second post should be the throttle notice: %s", b)
+	}
+	if inc := h.incident(t, "fp-orphan"); !inc.EndedAt.Valid {
+		t.Error("fp-orphan: row should be resolved even though the banner was dropped")
+	}
+	h.observer.mu.Lock()
+	defer h.observer.mu.Unlock()
+	if len(h.observer.drops) != 2 || h.observer.late != 0 {
+		t.Errorf("got %d rate-limit drops, %d late resolves; want 2, 0", len(h.observer.drops), h.observer.late)
+	}
+	var rateLimited int
+	for _, a := range h.observer.alerts {
+		if a == [2]string{"drop", "rate_limited"} {
+			rateLimited++
+		}
+	}
+	if rateLimited != 2 {
+		t.Errorf("alerts dropped as rate_limited: got %d, want 2", rateLimited)
+	}
+}
+
 func TestHandler_batchedMixedAlerts_processesAll(t *testing.T) {
 	h := newHandler(t, defaultAMConfig())
 

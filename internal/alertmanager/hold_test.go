@@ -291,6 +291,50 @@ func TestFlush_overRateLimit_postsThrottleNoticeAndReleases(t *testing.T) {
 	}
 }
 
+func TestFlush_exhaustedRateLimit_landsHeldResolveThrottlesHeldFiring(t *testing.T) {
+	cfg := defaultAMConfig()
+	cfg.RateLimit = config.AlertmanagerRateLimit{
+		PerChannel:  1,
+		Window:      config.Duration(time.Hour),
+		NoticeEvery: config.Duration(24 * time.Hour),
+	}
+	h, g := newHeldHandler(t, cfg)
+	g.held.Store(false)
+	h.post(t, firingWebhook("fp-pre")) // spends the budget
+	g.held.Store(true)
+	h.post(t, resolvedWebhook("fp-pre"))
+	h.post(t, firingWebhook("fp-open"))
+
+	g.held.Store(false)
+	summary, err := h.handler.Flush(context.Background())
+	if err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if want := "AM: 0 held alerts posted, 1 resolved during maintenance, 1 throttled"; summary != want {
+		t.Errorf("summary: got %q, want %q", summary, want)
+	}
+	if n := len(h.slack.reqsOf("chat.update")); n != 1 {
+		t.Errorf("chat.update: got %d, want 1 (held resolve edit)", n)
+	}
+	var parents, replies, notices int
+	for _, p := range h.slack.reqsOf("chat.postMessage") {
+		switch {
+		case strings.Contains(blocksJSON(t, p), "throttle engaged"):
+			notices++
+		case p.Body["thread_ts"] != nil && p.Body["thread_ts"] != "":
+			replies++
+		default:
+			parents++
+		}
+	}
+	if parents != 1 || replies != 1 || notices != 1 {
+		t.Errorf("got %d parents, %d replies, %d notices; want 1, 1, 1", parents, replies, notices)
+	}
+	if inc := h.incident(t, "fp-open"); inc.SlackTS != "" || !inc.ReleasedAt.Valid {
+		t.Errorf("fp-open: want throttled and released, got ts=%q released=%v", inc.SlackTS, inc.ReleasedAt.Valid)
+	}
+}
+
 func TestFlush_slackFailure_leavesRowForRetry(t *testing.T) {
 	ctx := context.Background()
 	h, g := newHeldHandler(t, defaultAMConfig())

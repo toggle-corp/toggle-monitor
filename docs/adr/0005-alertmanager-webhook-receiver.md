@@ -165,6 +165,12 @@ to #ops-critical in the last 30m") and suppress further notices for
 does not batch, drop, or rewrite alerts; it just nudges the operator
 when something is misconfigured.
 
+> **Amended (2026-12):** a resolve that edits an existing parent
+> and replies in its thread skips the limiter and spends no budget. AM
+> does not resend a resolve, so a dropped edit would leave the parent
+> FIRING for good. Firing parents and standalone late-resolve banners
+> stay limited.
+
 ### Multi-alert batching
 
 AM webhooks carry an `alerts[]` array. Each alert is processed

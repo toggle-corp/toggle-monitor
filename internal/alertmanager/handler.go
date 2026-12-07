@@ -415,7 +415,9 @@ type alertOutcome struct {
 
 // processAlert is the per-alert state machine: cascade resolve → channel
 // lookup → fingerprint lock → maintenance hold or rate-limit check →
-// firing or resolved branch. Returns the outcome tally for the batch
+// firing or resolved branch. A firing alert takes the rate limiter here;
+// a resolve takes it in handleResolved, and only when it posts a
+// standalone message. Returns the outcome tally for the batch
 // aggregator. A critical alert (resolved `critical: true`) skips the
 // hold and the rate limiter and posts live (ADR-0020); the decision
 // comes from this delivery's match result.
@@ -485,7 +487,7 @@ func (h *Handler) processAlert(ctx context.Context, alert Alert, env Envelope, r
 
 		// A held delivery posts nothing, so it is decided before the rate
 		// limiter and consumes none of the channel's budget. The flush
-		// spends that budget when it posts.
+		// spends that budget when it posts a held parent.
 		if h.held() {
 			switch alert.Status {
 			case AlertStatusFiring:
@@ -495,7 +497,7 @@ func (h *Handler) processAlert(ctx context.Context, alert Alert, env Envelope, r
 			}
 		}
 
-		if !h.allowOrThrottle(ctx, ch, resolved.Channel, alog) {
+		if alert.Status == AlertStatusFiring && !h.allowOrThrottle(ctx, ch, resolved.Channel, alog) {
 			if h.observer != nil {
 				h.observer.AMAlertProcessed("drop", "rate_limited")
 			}
@@ -622,6 +624,11 @@ func (h *Handler) handleFiring(ctx context.Context, alert Alert, env Envelope, r
 // thread-replies on resolve. If no open row exists this is a late-
 // resolve (resolved arrived before any firing webhook we saw) — we post
 // a standalone late-resolve message and skip persistence.
+//
+// Only the standalone posts (late resolve, or an open row with no
+// parent) go through the rate limiter. Editing a parent and replying in
+// its thread bypasses it and consumes no budget: a dropped edit would
+// leave the parent FIRING for good, since AM does not resend a resolve.
 func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope, resolved Resolved, ch slack.ChannelInfo, rawBody []byte, alog *slog.Logger) alertOutcome {
 	incident, err := h.repo.MarkAMResolved(ctx, alert.Fingerprint, alert.EndsAt)
 	if err != nil {
@@ -656,6 +663,9 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 		// late-resolve message and increment the late-resolve counter.
 		// We do not persist a row for this (mirrors the "ignored alert"
 		// choice — no incident_id, no audit trail).
+		if h.resolvePostThrottled(ctx, ch, resolved.Channel, resolved.Critical, alog) {
+			return alertOutcome{dropped: 1}
+		}
 		mentions := h.mentionResolver.Resolve(resolved.Notify)
 		downtime := alert.EndsAt.Sub(alert.StartsAt)
 		if downtime < 0 {
@@ -714,6 +724,7 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 	// re-annotated mid-incident (ADR-0013), or an informer that had not
 	// synced when the alert opened. Edit and reply as the recorded
 	// channel's bot, not this delivery's.
+	chSlug := resolved.Channel
 	if incident.ChannelSlug != "" && incident.ChannelSlug != resolved.Channel {
 		parentCh, ok := h.channels(incident.ChannelSlug)
 		if !ok {
@@ -727,6 +738,7 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 		alog.Info("am.alert.channel_moved",
 			"parent_channel", incident.ChannelSlug, "resolved_channel", resolved.Channel)
 		ch = parentCh
+		chSlug = incident.ChannelSlug
 	}
 
 	mentions := h.mentionResolver.Resolve(resolved.Notify)
@@ -753,6 +765,9 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 		// even though there's no parent to edit. Mirrors the
 		// internal/slack notifier's resolve-with-missing-thread-ref path.
 		alog.Warn("am.alert.resolve_no_thread", "incident_id", incident.ID)
+		if h.resolvePostThrottled(ctx, ch, chSlug, resolved.Critical, alog) {
+			return alertOutcome{dropped: 1}
+		}
 		msg := BuildAMLateResolve(resolveIn)
 		postCtx, cancel := context.WithTimeout(ctx, h.slackTimeout)
 		defer cancel()
@@ -812,6 +827,19 @@ func (h *Handler) handleResolved(ctx context.Context, alert Alert, env Envelope,
 		h.observer.AMAlertProcessed("success", "ok")
 	}
 	return alertOutcome{processed: 1}
+}
+
+// resolvePostThrottled applies the per-channel limiter to a resolve that
+// posts a standalone message. A critical alert bypasses the limiter. On
+// a drop it counts the alert as rate limited and returns true.
+func (h *Handler) resolvePostThrottled(ctx context.Context, ch slack.ChannelInfo, channelSlug string, critical bool, alog *slog.Logger) bool {
+	if critical || h.allowOrThrottle(ctx, ch, channelSlug, alog) {
+		return false
+	}
+	if h.observer != nil {
+		h.observer.AMAlertProcessed("drop", "rate_limited")
+	}
+	return true
 }
 
 // allowOrThrottle consults the per-channel limiter. On a drop it

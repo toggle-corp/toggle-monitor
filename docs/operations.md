@@ -656,7 +656,7 @@ life of the pause. When on, alerts are stored but not posted. At the
 end a flush posts held alerts still firing (with a note giving when
 they fired), applies held resolves to their existing messages, skips
 alerts that fired and resolved inside the window, and respects
-`rateLimit.perChannel`. See
+`rateLimit.perChannel` for the parents it posts. See
 [`alertmanager.md`](alertmanager.md#hold-during-maintenance).
 
 **Announcements.** Pause, extend, resume and expiry each post to Slack

@@ -208,7 +208,7 @@ func (h *Handler) retryFlush(ctx context.Context) {
 type flushCounts struct {
 	posted    int // held alerts still firing, posted now
 	resolved  int // held alerts or held resolves that resolved inside the window
-	throttled int // posts or edits the rate limiter dropped
+	throttled int // parent posts the rate limiter dropped
 	failed    int // rows a Slack call or read failed for
 	retry     int // failed rows left unreleased for a retry
 }
@@ -239,8 +239,10 @@ func (c flushCounts) summary() string {
 //     reply in its thread
 //   - fired and resolved inside the window: post nothing
 //
-// Posts and edits go through the per-channel rate limiter; a drop gets
-// the usual throttle notice and the row stays stored. Each processed row
+// Parent posts go through the per-channel rate limiter; a drop gets the
+// usual throttle notice and the row stays stored. Resolve edits bypass
+// the limiter and consume no budget, so every held resolve lands on its
+// parent. Each processed row
 // is marked released. A row whose Slack call fails with an error a
 // retry can fix stays unreleased: RunFlushRetry retries it, and a
 // still-firing one is also posted by AM's next repeat-firing. A row
@@ -368,7 +370,8 @@ func (h *Handler) flushOpen(ctx context.Context, inc *store.AMIncident, c *flush
 }
 
 // flushResolve edits the parent of an alert whose resolve was held and
-// replies in its thread. A failed edit leaves the row unreleased for a
+// replies in its thread. It bypasses the rate limiter, like a live
+// resolve with a parent. A failed edit leaves the row unreleased for a
 // retry; once the edit lands the row is released even if the reply
 // fails, so a retry never repeats the reply.
 func (h *Handler) flushResolve(ctx context.Context, inc *store.AMIncident, c *flushCounts, alog *slog.Logger) {
@@ -376,11 +379,6 @@ func (h *Handler) flushResolve(ctx context.Context, inc *store.AMIncident, c *fl
 	if !ok {
 		alog.Error("am.flush.channel_unknown", "channel", inc.ChannelSlug)
 		c.failed++
-		h.release(ctx, inc, alog)
-		return
-	}
-	if !h.allowOrThrottle(ctx, ch, inc.ChannelSlug, alog) {
-		c.throttled++
 		h.release(ctx, inc, alog)
 		return
 	}
